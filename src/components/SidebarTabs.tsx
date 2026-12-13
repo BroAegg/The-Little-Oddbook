@@ -41,26 +41,28 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
             key={tab.id}
             type="button"
             onClick={() => onSelectTab(tab.id)}
-            whileHover={{ x: 4 }}
-            whileTap={{ x: 1 }}
+            initial={{ x: -16 }}
+            animate={{ x: -16 }}
+            whileHover={{ x: -10 }}
+            whileTap={{ x: -13 }}
             transition={{ type: 'spring', stiffness: 450, damping: 32 }}
             style={{
               zIndex: tab.zIndex,
               marginTop: idx === 0 ? 0 : '-18px',
             }}
-            className="relative w-[58px] h-[23.5vh] min-h-[146px] max-h-[210px] pointer-events-auto cursor-pointer focus:outline-none group"
+            className="relative w-[74px] h-[23.5vh] min-h-[146px] max-h-[210px] pl-[16px] pointer-events-auto cursor-pointer focus:outline-none group"
             aria-expanded={isActive}
             aria-label={`${tab.label} drawer`}
           >
-            {/* Trapezoid bookmark shape: flat top, angled bottom-right to bottom-left */}
+            {/* Trapezoid bookmark shape with 16px left bleed so hover slide never exposes a left-edge gap */}
             <svg
-              viewBox="0 0 60 185"
+              viewBox="0 0 76 185"
               preserveAspectRatio="none"
               className="absolute inset-0 w-full h-full drop-shadow-[1px_2px_2px_rgba(60,45,30,0.12)]"
               aria-hidden="true"
             >
               <polygon
-                points="0,0 60,0 60,144 0,185"
+                points="0,0 76,0 76,144 16,185 0,185"
                 fill={tab.color}
               />
             </svg>
