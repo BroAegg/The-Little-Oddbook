@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { getMarkerTool } from '../data/markerRegistry';
 import {
   DEFAULT_TAPE_THICKNESS,
   getTapePattern,
@@ -12,6 +13,12 @@ import {
   CutInteractionMode,
   GluedPaperLayer,
   JournalBook,
+  MarkerEditorSession,
+  MarkerMode,
+  MarkerStrokeLayer,
+  MarkerTextDraft,
+  MarkerTextLayer,
+  MarkerToolId,
   NotebookSpread,
   PaperEditorSession,
   PaperPiece,
@@ -79,6 +86,25 @@ function createEmptyTapeEditor(endStyle: TapeEndStyle = 'straight'): TapeEditorS
   };
 }
 
+function createEmptyMarkerEditor(
+  tool: MarkerToolId = 'marker',
+  color = '#18E0D8'
+): MarkerEditorSession {
+  return {
+    active: false,
+    mode: null,
+    tool,
+    color,
+    drawerOpen: false,
+    drawerView: 'tools',
+    fontPickerTool: tool,
+    textModalOpen: false,
+    draftText: null,
+    draftStrokes: [],
+    modeHintPulse: 0,
+  };
+}
+
 function makeDefaultMarquee(piece: PaperPiece | undefined): CropMarquee {
   if (!piece) {
     return { x: 760, y: 340, width: 260, height: 220, rotation: -18 };
@@ -95,20 +121,44 @@ function makeDefaultMarquee(piece: PaperPiece | undefined): CropMarquee {
   };
 }
 
-/** Serialize async saves sequentially so rapid mutations never overwrite newer state */
-let pendingSaveChain: Promise<void> = Promise.resolve();
+/**
+ * Serialize async saves sequentially, while starting immediately when idle
+ * so synchronous localStorage adapters flush before any fast page reload.
+ */
+let activeSavePromise: Promise<void> | null = null;
+let queuedBookSnapshot: JournalBook | null = null;
+
+function flushBookSave(book: JournalBook) {
+  const run = async () => {
+    try {
+      await journalStorage.saveBook(book);
+    } catch {
+      // Storage errors are non-fatal for active play
+    } finally {
+      activeSavePromise = null;
+      if (queuedBookSnapshot) {
+        const next = queuedBookSnapshot;
+        queuedBookSnapshot = null;
+        flushBookSave(next);
+      }
+    }
+  };
+  activeSavePromise = run();
+}
 
 function queueBookSave(book: JournalBook) {
   const snapshot: JournalBook = {
     ...book,
     updatedAt: book.updatedAt,
   };
-  pendingSaveChain = pendingSaveChain
-    .then(() => journalStorage.saveBook(snapshot))
-    .catch(() => {
-      // Storage errors are non-fatal for active play
-    });
+  if (activeSavePromise) {
+    queuedBookSnapshot = snapshot;
+    return;
+  }
+  flushBookSave(snapshot);
 }
+
+let hydrateInFlight: Promise<void> | null = null;
 
 function buildBookFromState(
   state: Pick<
@@ -142,6 +192,7 @@ interface JournalStore {
   muted: boolean;
   editor: PaperEditorSession;
   tapeEditor: TapeEditorSession;
+  markerEditor: MarkerEditorSession;
   toastMessage: string | null;
 
   // Async storage hydration
@@ -201,6 +252,29 @@ interface JournalStore {
   commitTape: () => void;
   cancelTape: () => void;
   handleTapeBackOrUndo: () => void;
+
+  // Marker editor lifecycle (Text & Freehand Draw)
+  openMarkerSession: () => void;
+  toggleMarkerDrawer: () => void;
+  closeMarkerDrawer: () => void;
+  pickMarkerMode: (mode: MarkerMode) => void;
+  selectMarkerToolInDrawer: (tool: MarkerToolId) => void;
+  backToMarkerToolsInDrawer: () => void;
+  selectMarkerFont: (tool: MarkerToolId, fontFamily: string) => void;
+  setMarkerColor: (color: string) => void;
+  openTextModal: () => void;
+  cancelTextModal: () => void;
+  confirmTextModal: (text: string) => void;
+  updateDraftTextTransform: (
+    patch: Partial<Pick<MarkerTextDraft, 'x' | 'y' | 'fontSize' | 'rotation'>>
+  ) => void;
+  discardDraftText: () => void;
+  commitMarkerText: () => void;
+  beginMarkerStroke: (pt: Point) => void;
+  appendMarkerStrokePoint: (pt: Point) => void;
+  commitMarkerStrokes: () => void;
+  cancelMarkerMode: () => void;
+  handleMarkerBackOrUndo: () => void;
 }
 
 const initialBook = createDefaultBook(5);
@@ -219,36 +293,49 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
   muted: false,
   editor: createEmptyEditor(),
   tapeEditor: createEmptyTapeEditor(),
+  markerEditor: createEmptyMarkerEditor(),
   toastMessage: null,
 
   hydrate: async () => {
     if (get().hydrated) return;
-    const [savedBook, prefs] = await Promise.all([
-      journalStorage.loadBook(),
-      journalStorage.loadPreferences(),
-    ]);
+    if (hydrateInFlight) return hydrateInFlight;
 
-    sfx.setMuted(prefs.muted);
+    hydrateInFlight = (async () => {
+      const [savedBook, prefs] = await Promise.all([
+        journalStorage.loadBook(),
+        journalStorage.loadPreferences(),
+      ]);
 
-    if (savedBook) {
-      set({
-        hydrated: true,
-        bookId: savedBook.id,
-        bookTitle: savedBook.title,
-        bookCreatedAt: savedBook.createdAt,
-        bookUpdatedAt: savedBook.updatedAt,
-        spreads: savedBook.spreads,
-        currentSpreadIndex: savedBook.currentSpreadIndex,
-        muted: prefs.muted,
-      });
-    } else {
-      const fresh = buildBookFromState(get(), nowIso());
-      set({ hydrated: true, muted: prefs.muted });
-      queueBookSave(fresh);
-    }
+      sfx.setMuted(prefs.muted);
+
+      if (savedBook) {
+        set({
+          hydrated: true,
+          bookId: savedBook.id,
+          bookTitle: savedBook.title,
+          bookCreatedAt: savedBook.createdAt,
+          bookUpdatedAt: savedBook.updatedAt,
+          spreads: savedBook.spreads,
+          currentSpreadIndex: savedBook.currentSpreadIndex,
+          muted: prefs.muted,
+        });
+      } else {
+        const fresh = buildBookFromState(get(), nowIso());
+        set({ hydrated: true, muted: prefs.muted });
+        queueBookSave(fresh);
+      }
+    })().finally(() => {
+      hydrateInFlight = null;
+    });
+
+    return hydrateInFlight;
   },
 
   toggleTab: (tab) => {
+    if (tab === 'marker') {
+      get().openMarkerSession();
+      return;
+    }
     sfx.playTap();
     set((s) => ({ openTab: s.openTab === tab ? null : tab }));
   },
@@ -1184,6 +1271,511 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
 
     set({
       tapeEditor: createEmptyTapeEditor(tapeEditor.endStyle),
+      toastMessage: null,
+    });
+  },
+
+  // -------------------------------------------------------------------------
+  // Phase 3: Marker Sidebar (Dual Text & Freehand Drawing Mode)
+  // -------------------------------------------------------------------------
+
+  openMarkerSession: () => {
+    sfx.playTap();
+    const prev = get().markerEditor;
+    set({
+      openTab: null,
+      toastMessage: null,
+      editor: createEmptyEditor(),
+      tapeEditor: createEmptyTapeEditor(get().tapeEditor.endStyle),
+      markerEditor: {
+        ...createEmptyMarkerEditor(prev.tool, prev.color),
+        active: true,
+        mode: null,
+        drawerOpen: true,
+        drawerView: 'tools',
+      },
+    });
+  },
+
+  toggleMarkerDrawer: () => {
+    const { markerEditor } = get();
+    if (!markerEditor.active) return;
+    sfx.playTap();
+    if (markerEditor.mode === null) {
+      set({
+        markerEditor: createEmptyMarkerEditor(
+          markerEditor.tool,
+          markerEditor.color
+        ),
+      });
+      return;
+    }
+    set({
+      markerEditor: {
+        ...markerEditor,
+        drawerOpen: !markerEditor.drawerOpen,
+        drawerView: 'tools',
+      },
+    });
+  },
+
+  closeMarkerDrawer: () => {
+    const { markerEditor } = get();
+    if (!markerEditor.active || !markerEditor.drawerOpen) return;
+    sfx.playTap();
+    if (markerEditor.mode === null) {
+      set({
+        markerEditor: createEmptyMarkerEditor(
+          markerEditor.tool,
+          markerEditor.color
+        ),
+      });
+      return;
+    }
+    set({
+      markerEditor: {
+        ...markerEditor,
+        drawerOpen: false,
+        drawerView: 'tools',
+      },
+    });
+  },
+
+  pickMarkerMode: (mode) => {
+    const { markerEditor } = get();
+    if (!markerEditor.active) return;
+    sfx.playTap();
+
+    if (mode === 'text') {
+      const hasDraft = markerEditor.draftText !== null;
+      set({
+        markerEditor: {
+          ...markerEditor,
+          mode: 'text',
+          drawerOpen: false,
+          drawerView: 'tools',
+          textModalOpen: !hasDraft,
+          color: hasDraft ? markerEditor.draftText!.color : '#1E1E1E',
+        },
+      });
+    } else {
+      set({
+        markerEditor: {
+          ...markerEditor,
+          mode: 'draw',
+          drawerOpen: false,
+          drawerView: 'tools',
+          textModalOpen: false,
+          // Keep vibrant cyan default when switching freshly into Draw mode if color was untouched black
+          color:
+            markerEditor.mode === null || markerEditor.color === '#1E1E1E'
+              ? '#18E0D8'
+              : markerEditor.color,
+        },
+      });
+    }
+  },
+
+  selectMarkerToolInDrawer: (tool) => {
+    const { markerEditor } = get();
+    if (!markerEditor.active) return;
+    sfx.playTap();
+
+    if (markerEditor.mode === null) {
+      // Gently pulse "pick mode first" prompt (Marker_1)
+      set({
+        markerEditor: {
+          ...markerEditor,
+          modeHintPulse: markerEditor.modeHintPulse + 1,
+        },
+      });
+      return;
+    }
+
+    if (markerEditor.mode === 'text') {
+      // Transition drawer into Tool-Specific Font List Sub-Panel (Marker_4 / Marker_6)
+      set({
+        markerEditor: {
+          ...markerEditor,
+          tool,
+          fontPickerTool: tool,
+          drawerView: 'fonts',
+        },
+      });
+      return;
+    }
+
+    // In Draw mode, selecting a brush activates it and closes drawer so player can draw immediately
+    set({
+      markerEditor: {
+        ...markerEditor,
+        tool,
+        drawerOpen: false,
+        drawerView: 'tools',
+      },
+    });
+  },
+
+  backToMarkerToolsInDrawer: () => {
+    sfx.playTap();
+    set((s) => ({
+      markerEditor: {
+        ...s.markerEditor,
+        drawerView: 'tools',
+      },
+    }));
+  },
+
+  selectMarkerFont: (tool, fontFamily) => {
+    sfx.playTap();
+    set((s) => ({
+      markerEditor: {
+        ...s.markerEditor,
+        tool,
+        draftText: s.markerEditor.draftText
+          ? {
+              ...s.markerEditor.draftText,
+              tool,
+              fontFamily,
+            }
+          : null,
+      },
+    }));
+  },
+
+  setMarkerColor: (color) => {
+    set((s) => ({
+      markerEditor: {
+        ...s.markerEditor,
+        color,
+        draftText: s.markerEditor.draftText
+          ? { ...s.markerEditor.draftText, color }
+          : null,
+      },
+    }));
+  },
+
+  openTextModal: () => {
+    sfx.playTap();
+    set((s) => ({
+      markerEditor: {
+        ...s.markerEditor,
+        drawerOpen: false,
+        textModalOpen: true,
+      },
+    }));
+  },
+
+  cancelTextModal: () => {
+    const { markerEditor } = get();
+    sfx.playTap();
+    if (!markerEditor.draftText) {
+      set({
+        markerEditor: createEmptyMarkerEditor(
+          markerEditor.tool,
+          markerEditor.color
+        ),
+      });
+      return;
+    }
+    set({
+      markerEditor: {
+        ...markerEditor,
+        textModalOpen: false,
+      },
+    });
+  },
+
+  confirmTextModal: (rawText) => {
+    const cleaned = rawText.trim();
+    const { markerEditor } = get();
+    if (!cleaned) {
+      get().cancelTextModal();
+      return;
+    }
+    sfx.playTap();
+
+    if (markerEditor.draftText) {
+      set({
+        markerEditor: {
+          ...markerEditor,
+          textModalOpen: false,
+          draftText: {
+            ...markerEditor.draftText,
+            text: cleaned,
+          },
+        },
+      });
+      return;
+    }
+
+    const defaultFont =
+      getMarkerTool(markerEditor.tool).fonts[0]?.fontFamily ??
+      '"Open Sans", sans-serif';
+    const initialSize = defaultFont.includes('Climate Crisis') ? 28 : 34;
+
+    set({
+      markerEditor: {
+        ...markerEditor,
+        textModalOpen: false,
+        draftText: {
+          text: cleaned,
+          tool: markerEditor.tool,
+          fontFamily: defaultFont,
+          color: markerEditor.color || '#1E1E1E',
+          x: 794,
+          y: 224,
+          fontSize: initialSize,
+          rotation: 0,
+        },
+      },
+    });
+  },
+
+  updateDraftTextTransform: (patch) => {
+    set((s) => {
+      if (!s.markerEditor.draftText) return s;
+      return {
+        markerEditor: {
+          ...s.markerEditor,
+          draftText: {
+            ...s.markerEditor.draftText,
+            ...patch,
+          },
+        },
+      };
+    });
+  },
+
+  discardDraftText: () => {
+    const { markerEditor } = get();
+    sfx.playTrashCrumple();
+    set({
+      markerEditor: createEmptyMarkerEditor(
+        markerEditor.tool,
+        markerEditor.color
+      ),
+    });
+  },
+
+  commitMarkerText: () => {
+    const state = get();
+    const { markerEditor, spreads, currentSpreadIndex, pastSpreads } = state;
+    if (!markerEditor.active || !markerEditor.draftText) return;
+
+    const draft = markerEditor.draftText;
+    const activeSpread = spreads[currentSpreadIndex];
+    const maxMarkerZ = (activeSpread?.layers ?? []).reduce((max, layer) => {
+      if (layer.type === 'markerText' || layer.type === 'markerStroke') {
+        return Math.max(max, layer.zIndex);
+      }
+      return max;
+    }, 29);
+
+    const ts = nowIso();
+    const newTextLayer: MarkerTextLayer = {
+      id: generateId(),
+      type: 'markerText',
+      kind: 'markerText',
+      text: draft.text,
+      tool: draft.tool,
+      fontFamily: draft.fontFamily,
+      color: draft.color,
+      x: draft.x,
+      y: draft.y,
+      fontSize: draft.fontSize,
+      rotation: draft.rotation,
+      zIndex: maxMarkerZ + 1,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+
+    const nextPast = [...pastSpreads, spreads].slice(-40);
+    const nextSpreads = spreads.map((sp, idx) =>
+      idx === currentSpreadIndex
+        ? { ...sp, layers: [...sp.layers, newTextLayer], updatedAt: ts }
+        : sp
+    );
+
+    sfx.playPaperStick();
+    set({
+      spreads: nextSpreads,
+      pastSpreads: nextPast,
+      futureSpreads: [],
+      bookUpdatedAt: ts,
+      markerEditor: createEmptyMarkerEditor(
+        markerEditor.tool,
+        markerEditor.color
+      ),
+    });
+
+    queueBookSave(
+      buildBookFromState({ ...state, spreads: nextSpreads }, ts)
+    );
+  },
+
+  beginMarkerStroke: (pt) => {
+    const { markerEditor } = get();
+    if (!markerEditor.active || markerEditor.mode !== 'draw') return;
+    const toolDef = getMarkerTool(markerEditor.tool);
+    sfx.playMarkerDraw(markerEditor.tool, 6);
+    set({
+      markerEditor: {
+        ...markerEditor,
+        drawerOpen: false,
+        draftStrokes: [
+          ...markerEditor.draftStrokes,
+          {
+            id: generateId(),
+            tool: markerEditor.tool,
+            color: markerEditor.color,
+            strokeWidth: toolDef.strokeWidth,
+            points: [{ x: pt.x, y: pt.y }],
+          },
+        ],
+      },
+    });
+  },
+
+  appendMarkerStrokePoint: (pt) => {
+    const { markerEditor } = get();
+    if (
+      !markerEditor.active ||
+      markerEditor.mode !== 'draw' ||
+      markerEditor.draftStrokes.length === 0
+    ) {
+      return;
+    }
+
+    const lastStroke =
+      markerEditor.draftStrokes[markerEditor.draftStrokes.length - 1];
+    const lastPt = lastStroke.points[lastStroke.points.length - 1];
+    const dist = lastPt ? Math.hypot(pt.x - lastPt.x, pt.y - lastPt.y) : 99;
+    if (dist < 2.5) return;
+
+    sfx.playMarkerDraw(lastStroke.tool, dist);
+    const updatedLast = {
+      ...lastStroke,
+      points: [...lastStroke.points, { x: pt.x, y: pt.y }],
+    };
+
+    set({
+      markerEditor: {
+        ...markerEditor,
+        draftStrokes: [
+          ...markerEditor.draftStrokes.slice(0, -1),
+          updatedLast,
+        ],
+      },
+    });
+  },
+
+  commitMarkerStrokes: () => {
+    const state = get();
+    const { markerEditor, spreads, currentSpreadIndex, pastSpreads } = state;
+    if (!markerEditor.active || markerEditor.draftStrokes.length === 0) return;
+
+    const activeSpread = spreads[currentSpreadIndex];
+    let nextZ = (activeSpread?.layers ?? []).reduce((max, layer) => {
+      if (layer.type === 'markerText' || layer.type === 'markerStroke') {
+        return Math.max(max, layer.zIndex);
+      }
+      return max;
+    }, 29);
+
+    const ts = nowIso();
+    const newLayers: MarkerStrokeLayer[] = markerEditor.draftStrokes.map(
+      (s) => {
+        nextZ += 1;
+        return {
+          id: generateId(),
+          type: 'markerStroke',
+          kind: 'markerStroke',
+          tool: s.tool,
+          color: s.color,
+          strokeWidth: s.strokeWidth,
+          points: s.points.map((p) => ({ x: p.x, y: p.y })),
+          zIndex: nextZ,
+          createdAt: ts,
+          updatedAt: ts,
+        };
+      }
+    );
+
+    const nextPast = [...pastSpreads, spreads].slice(-40);
+    const nextSpreads = spreads.map((sp, idx) =>
+      idx === currentSpreadIndex
+        ? { ...sp, layers: [...sp.layers, ...newLayers], updatedAt: ts }
+        : sp
+    );
+
+    sfx.playPaperStick();
+    set({
+      spreads: nextSpreads,
+      pastSpreads: nextPast,
+      futureSpreads: [],
+      bookUpdatedAt: ts,
+      markerEditor: createEmptyMarkerEditor(
+        markerEditor.tool,
+        markerEditor.color
+      ),
+    });
+
+    queueBookSave(
+      buildBookFromState({ ...state, spreads: nextSpreads }, ts)
+    );
+  },
+
+  cancelMarkerMode: () => {
+    const { markerEditor } = get();
+    if (!markerEditor.active) return;
+    sfx.playTap();
+    set({
+      markerEditor: createEmptyMarkerEditor(
+        markerEditor.tool,
+        markerEditor.color
+      ),
+      toastMessage: null,
+    });
+  },
+
+  handleMarkerBackOrUndo: () => {
+    const { markerEditor } = get();
+    if (!markerEditor.active) return;
+
+    if (markerEditor.drawerOpen && markerEditor.drawerView === 'fonts') {
+      sfx.playTap();
+      set({
+        markerEditor: { ...markerEditor, drawerView: 'tools' },
+      });
+      return;
+    }
+
+    if (markerEditor.drawerOpen && markerEditor.mode !== null) {
+      sfx.playTap();
+      set({
+        markerEditor: { ...markerEditor, drawerOpen: false },
+      });
+      return;
+    }
+
+    if (markerEditor.mode === 'draw' && markerEditor.draftStrokes.length > 0) {
+      sfx.playPaperRustle();
+      set({
+        markerEditor: {
+          ...markerEditor,
+          draftStrokes: markerEditor.draftStrokes.slice(0, -1),
+        },
+      });
+      return;
+    }
+
+    sfx.playTap();
+    set({
+      markerEditor: createEmptyMarkerEditor(
+        markerEditor.tool,
+        markerEditor.color
+      ),
       toastMessage: null,
     });
   },

@@ -1,7 +1,15 @@
 import React from 'react';
+import { getMarkerTool } from '../data/markerRegistry';
 import { DEFAULT_TAPE_THICKNESS } from '../data/tapeRegistry';
-import { NOTEBOOK_METRICS, PageLayer, TapeLayer } from '../types/journal';
+import {
+  MarkerStrokeLayer,
+  MarkerTextLayer,
+  NOTEBOOK_METRICS,
+  PageLayer,
+  TapeLayer,
+} from '../types/journal';
 import { pieceToSvgPath } from '../utils/polygonMath';
+import { buildSmoothStrokePath } from '../utils/strokeMath';
 import { buildTapePath, computeTapeTransform } from '../utils/tapeMath';
 import { getPatternFillUrl, PaperPatternsDefs } from './PaperPatternsDefs';
 import { getTapeFillUrl, TapePatternsDefs } from './TapePatternsDefs';
@@ -9,6 +17,8 @@ import { getTapeFillUrl, TapePatternsDefs } from './TapePatternsDefs';
 interface NotebookSpreadProps {
   svgRef: React.RefObject<SVGSVGElement | null>;
   layers: PageLayer[];
+  /** Live drawing strokes rendered clipped to pages & UNDER the 13 spiral rings */
+  underRingsOverlay?: React.ReactNode;
   /** Optional interactive editor overlay rendered above the notebook */
   children?: React.ReactNode;
   onPointerDown?: React.PointerEventHandler<SVGSVGElement>;
@@ -16,6 +26,7 @@ interface NotebookSpreadProps {
   onPointerUp?: React.PointerEventHandler<SVGSVGElement>;
   onPointerCancel?: React.PointerEventHandler<SVGSVGElement>;
   hideCursor?: boolean;
+  crosshairCursor?: boolean;
 }
 
 /**
@@ -29,12 +40,14 @@ interface NotebookSpreadProps {
 export const NotebookSpread: React.FC<NotebookSpreadProps> = ({
   svgRef,
   layers,
+  underRingsOverlay,
   children,
   onPointerDown,
   onPointerMove,
   onPointerUp,
   onPointerCancel,
   hideCursor = false,
+  crosshairCursor = false,
 }) => {
   const {
     viewBoxWidth,
@@ -63,7 +76,7 @@ export const NotebookSpread: React.FC<NotebookSpreadProps> = ({
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerCancel}
       className={`fixed inset-0 w-full h-full overflow-visible select-none ${
-        hideCursor ? 'cursor-none' : ''
+        hideCursor ? 'cursor-none' : crosshairCursor ? 'cursor-crosshair' : ''
       }`}
       role="img"
       aria-label="The Little Oddbook spiral notebook spread"
@@ -108,6 +121,23 @@ export const NotebookSpread: React.FC<NotebookSpreadProps> = ({
           <stop offset="0%" stopColor="#FDF8E7" stopOpacity="0" />
           <stop offset="100%" stopColor="#CFC4AA" stopOpacity="0.55" />
         </linearGradient>
+
+        {/* Subtle textured graphite filter for Pencil strokes */}
+        <filter id="pencil-graphite" x="-8%" y="-8%" width="116%" height="116%">
+          <feTurbulence
+            type="fractalNoise"
+            baseFrequency="0.85"
+            numOctaves="2"
+            result="grain"
+          />
+          <feDisplacementMap
+            in="SourceGraphic"
+            in2="grain"
+            scale="2.4"
+            xChannelSelector="R"
+            yChannelSelector="G"
+          />
+        </filter>
       </defs>
 
       {/* LAYER 1: Offset soft warm drop shadow behind the notebook */}
@@ -213,24 +243,53 @@ export const NotebookSpread: React.FC<NotebookSpreadProps> = ({
             );
           })}
 
-        {/* 3C: Marker strokes (Phase 3 ready) */}
-        {layers.map((layer) => {
-          if (layer.type !== 'markerStroke') return null;
-          const d = layer.points
-            .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p.x},${p.y}`)
-            .join(' ');
-          return (
-            <path
-              key={layer.id}
-              d={d}
-              fill="none"
-              stroke={layer.color}
-              strokeWidth={layer.width}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          );
-        })}
+        {/* 3C: Committed Marker text & freehand strokes ABOVE paper & tape, UNDER spiral rings */}
+        {layers
+          .filter(
+            (l): l is MarkerStrokeLayer | MarkerTextLayer =>
+              l.type === 'markerStroke' || l.type === 'markerText'
+          )
+          .sort((a, b) => a.zIndex - b.zIndex)
+          .map((layer) => {
+            if (layer.type === 'markerStroke') {
+              const toolDef = getMarkerTool(layer.tool);
+              return (
+                <path
+                  key={layer.id}
+                  d={buildSmoothStrokePath(layer.points)}
+                  fill="none"
+                  stroke={layer.color}
+                  strokeWidth={layer.strokeWidth}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  opacity={toolDef.opacity}
+                  filter={toolDef.textured ? 'url(#pencil-graphite)' : undefined}
+                />
+              );
+            }
+
+            return (
+              <g
+                key={layer.id}
+                transform={`translate(${layer.x}, ${layer.y}) rotate(${layer.rotation})`}
+              >
+                <text
+                  x="0"
+                  y="0"
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fill={layer.color}
+                  fontSize={layer.fontSize}
+                  style={{ fontFamily: layer.fontFamily }}
+                >
+                  {layer.text}
+                </text>
+              </g>
+            );
+          })}
+
+        {/* 3D: Live Freehand Draw draft strokes (clipped to pages & UNDER spiral rings!) */}
+        {underRingsOverlay}
 
         {/* Subtle page stack bottom lip shading across both pages */}
         <rect

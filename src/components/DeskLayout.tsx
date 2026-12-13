@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
+import { getMarkerTool } from '../data/markerRegistry';
 import { useJournalStore } from '../store/useJournalStore';
 import { CropMarquee, PaperPiece, PenAnchor, Point } from '../types/journal';
 import { generateId } from '../utils/id';
@@ -9,6 +10,7 @@ import {
   getWorldPolygon,
   polygonCentroid,
 } from '../utils/polygonMath';
+import { buildSmoothStrokePath } from '../utils/strokeMath';
 import { snapTapeEndPoint } from '../utils/tapeMath';
 import { sfx } from '../utils/soundEffects';
 import { DrawerPanel } from './DrawerPanel';
@@ -21,6 +23,10 @@ import {
   SoundOnIcon,
   UndoSmallIcon,
 } from './Icons';
+import { MarkerChrome } from './MarkerChrome';
+import { MarkerDrawer } from './MarkerDrawer';
+import { MarkerTextModal } from './MarkerTextModal';
+import { MarkerTextOverlay } from './MarkerTextOverlay';
 import { NotebookSpread } from './NotebookSpread';
 import {
   computeAngleDeg,
@@ -111,6 +117,28 @@ type ActiveInteraction =
       startSvg: Point;
       origStart: Point;
       origEnd: Point;
+    }
+  | {
+      kind: 'marker-draw';
+    }
+  | {
+      kind: 'marker-drag-text';
+      startSvg: Point;
+      origX: number;
+      origY: number;
+      moved: boolean;
+    }
+  | {
+      kind: 'marker-resize-text';
+      center: Point;
+      startDist: number;
+      origFontSize: number;
+    }
+  | {
+      kind: 'marker-rotate-text';
+      center: Point;
+      startAngle: number;
+      origRotation: number;
     };
 
 function isPointInTrashCorner(clientX: number, clientY: number): boolean {
@@ -124,6 +152,7 @@ export const DeskLayout: React.FC = () => {
 
   const [pointerSvgPos, setPointerSvgPos] = useState<Point | null>(null);
   const [draggingPieceId, setDraggingPieceId] = useState<string | null>(null);
+  const [isDraggingText, setIsDraggingText] = useState(false);
   const [isOverTrash, setIsOverTrash] = useState(false);
   const [isDrawingPenHandle, setIsDrawingPenHandle] = useState(false);
 
@@ -136,6 +165,7 @@ export const DeskLayout: React.FC = () => {
     muted,
     editor,
     tapeEditor,
+    markerEditor,
     toastMessage,
     toggleTab,
     closeDrawer,
@@ -177,9 +207,28 @@ export const DeskLayout: React.FC = () => {
     commitTape,
     cancelTape,
     handleTapeBackOrUndo,
+    toggleMarkerDrawer,
+    closeMarkerDrawer,
+    pickMarkerMode,
+    selectMarkerToolInDrawer,
+    backToMarkerToolsInDrawer,
+    selectMarkerFont,
+    setMarkerColor,
+    openTextModal,
+    cancelTextModal,
+    confirmTextModal,
+    updateDraftTextTransform,
+    discardDraftText,
+    commitMarkerText,
+    beginMarkerStroke,
+    appendMarkerStrokePoint,
+    commitMarkerStrokes,
+    cancelMarkerMode,
+    handleMarkerBackOrUndo,
   } = useJournalStore();
 
-  const isAnyEditorActive = editor.active || tapeEditor.active;
+  const isAnyEditorActive =
+    editor.active || tapeEditor.active || markerEditor.active;
 
   const currentSpread = spreads[currentSpreadIndex] ?? spreads[0];
 
@@ -190,22 +239,26 @@ export const DeskLayout: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [toastMessage, clearToast]);
 
-  // Global keyboard shortcuts (Undo / Redo / Escape / Enter to Cut or Tape)
+  // Global keyboard shortcuts (Undo / Redo / Escape / Enter)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (markerEditor.textModalOpen) return;
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (editor.active) {
           handleBackOrUndo();
         } else if (tapeEditor.active) {
           handleTapeBackOrUndo();
+        } else if (markerEditor.active) {
+          handleMarkerBackOrUndo();
         } else if (e.shiftKey) {
           redoSpread();
         } else {
           undoSpread();
         }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
-        if (!editor.active && !tapeEditor.active) {
+        if (!isAnyEditorActive) {
           e.preventDefault();
           redoSpread();
         }
@@ -216,6 +269,12 @@ export const DeskLayout: React.FC = () => {
           handleCancel();
         } else if (tapeEditor.active) {
           cancelTape();
+        } else if (markerEditor.active) {
+          if (markerEditor.drawerOpen) {
+            closeMarkerDrawer();
+          } else {
+            cancelMarkerMode();
+          }
         }
       } else if (e.key === 'Enter') {
         if (
@@ -234,17 +293,24 @@ export const DeskLayout: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    isAnyEditorActive,
     editor.active,
     editor.tool,
     editor.penPath.anchors.length,
     tapeEditor.active,
     tapeEditor.draft,
     tapeEditor.isPulling,
+    markerEditor.active,
+    markerEditor.drawerOpen,
+    markerEditor.textModalOpen,
     openTab,
     handleBackOrUndo,
     handleTapeBackOrUndo,
+    handleMarkerBackOrUndo,
     handleCancel,
     cancelTape,
+    cancelMarkerMode,
+    closeMarkerDrawer,
     applyCut,
     commitTape,
     undoSpread,
@@ -494,8 +560,77 @@ export const DeskLayout: React.FC = () => {
     [clientToSvg]
   );
 
+  // Marker Text on-page manipulation handlers (drag, scale, rotate)
+  const handleStartDragText = useCallback(
+    (e: React.PointerEvent) => {
+      const draft = useJournalStore.getState().markerEditor.draftText;
+      if (!draft) return;
+      const svgPt = clientToSvg(e.clientX, e.clientY);
+      captureSvgPointer(e);
+      setIsDraggingText(true);
+      interactionRef.current = {
+        kind: 'marker-drag-text',
+        startSvg: svgPt,
+        origX: draft.x,
+        origY: draft.y,
+        moved: false,
+      };
+    },
+    [clientToSvg]
+  );
+
+  const handleStartResizeText = useCallback(
+    (e: React.PointerEvent) => {
+      const draft = useJournalStore.getState().markerEditor.draftText;
+      if (!draft) return;
+      const svgPt = clientToSvg(e.clientX, e.clientY);
+      const center = { x: draft.x, y: draft.y };
+      const startDist = Math.max(
+        18,
+        Math.hypot(svgPt.x - center.x, svgPt.y - center.y)
+      );
+      captureSvgPointer(e);
+      interactionRef.current = {
+        kind: 'marker-resize-text',
+        center,
+        startDist,
+        origFontSize: draft.fontSize,
+      };
+    },
+    [clientToSvg]
+  );
+
+  const handleStartRotateText = useCallback(
+    (e: React.PointerEvent) => {
+      const draft = useJournalStore.getState().markerEditor.draftText;
+      if (!draft) return;
+      const svgPt = clientToSvg(e.clientX, e.clientY);
+      const center = { x: draft.x, y: draft.y };
+      captureSvgPointer(e);
+      interactionRef.current = {
+        kind: 'marker-rotate-text',
+        center,
+        startAngle: computeAngleDeg(center, svgPt),
+        origRotation: draft.rotation,
+      };
+    },
+    [clientToSvg]
+  );
+
   const handleSvgPointerDown: React.PointerEventHandler<SVGSVGElement> = (e) => {
     const svgPt = clientToSvg(e.clientX, e.clientY);
+
+    // MARKER DRAW MODE: press anywhere on notebook/desk to draw smooth strokes
+    if (
+      markerEditor.active &&
+      markerEditor.mode === 'draw' &&
+      !markerEditor.drawerOpen
+    ) {
+      captureSvgPointer(e);
+      beginMarkerStroke(svgPt);
+      interactionRef.current = { kind: 'marker-draw' };
+      return;
+    }
 
     // TAPE MODE: press anywhere on desk/notebook to anchor & pull a fresh strip
     if (tapeEditor.active) {
@@ -609,7 +744,7 @@ export const DeskLayout: React.FC = () => {
   };
 
   const handleSvgPointerMove: React.PointerEventHandler<SVGSVGElement> = (e) => {
-    if (!editor.active && !tapeEditor.active) return;
+    if (!isAnyEditorActive) return;
     const svgPt = clientToSvg(e.clientX, e.clientY);
 
     if (
@@ -847,6 +982,44 @@ export const DeskLayout: React.FC = () => {
         );
         break;
       }
+
+      case 'marker-draw': {
+        appendMarkerStrokePoint(svgPt);
+        break;
+      }
+
+      case 'marker-drag-text': {
+        const dx = svgPt.x - act.startSvg.x;
+        const dy = svgPt.y - act.startSvg.y;
+        if (!act.moved && Math.hypot(dx, dy) > 2) {
+          act.moved = true;
+        }
+        updateDraftTextTransform({
+          x: act.origX + dx,
+          y: act.origY + dy,
+        });
+        setIsOverTrash(isPointInTrashCorner(e.clientX, e.clientY));
+        break;
+      }
+
+      case 'marker-resize-text': {
+        const currDist = Math.max(
+          16,
+          Math.hypot(svgPt.x - act.center.x, svgPt.y - act.center.y)
+        );
+        const ratio = currDist / act.startDist;
+        const nextSize = Math.max(16, Math.min(112, act.origFontSize * ratio));
+        updateDraftTextTransform({ fontSize: Math.round(nextSize) });
+        break;
+      }
+
+      case 'marker-rotate-text': {
+        const currAngle = computeAngleDeg(act.center, svgPt);
+        updateDraftTextTransform({
+          rotation: act.origRotation + (currAngle - act.startAngle),
+        });
+        break;
+      }
     }
   };
 
@@ -876,6 +1049,17 @@ export const DeskLayout: React.FC = () => {
       finishGlueStroke();
     } else if (act.kind === 'tape-pull') {
       finishPullTape();
+    } else if (act.kind === 'marker-drag-text') {
+      const droppedInTrash =
+        act.moved &&
+        typeof clientX === 'number' &&
+        typeof clientY === 'number' &&
+        isPointInTrashCorner(clientX, clientY);
+      setIsDraggingText(false);
+      setIsOverTrash(false);
+      if (droppedInTrash) {
+        discardDraftText();
+      }
     }
   };
 
@@ -907,7 +1091,7 @@ export const DeskLayout: React.FC = () => {
 
   return (
     <main className="relative w-full h-full desk-surface overflow-hidden">
-      {/* Interactive Open Spiral Notebook + Paper Editing Canvas */}
+      {/* Interactive Open Spiral Notebook + Paper / Tape / Marker Canvas */}
       <NotebookSpread
         svgRef={svgRef}
         layers={currentSpread.layers}
@@ -917,6 +1101,35 @@ export const DeskLayout: React.FC = () => {
         onPointerCancel={handleSvgPointerCancel}
         hideCursor={
           editor.active && editor.isScribblingGlue && !editor.settlingPieceId
+        }
+        crosshairCursor={
+          markerEditor.active &&
+          markerEditor.mode === 'draw' &&
+          !markerEditor.drawerOpen
+        }
+        underRingsOverlay={
+          markerEditor.active && markerEditor.draftStrokes.length > 0 ? (
+            <g pointerEvents="none">
+              {markerEditor.draftStrokes.map((stroke) => {
+                const toolDef = getMarkerTool(stroke.tool);
+                return (
+                  <path
+                    key={stroke.id}
+                    d={buildSmoothStrokePath(stroke.points)}
+                    fill="none"
+                    stroke={stroke.color}
+                    strokeWidth={stroke.strokeWidth}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    opacity={toolDef.opacity}
+                    filter={
+                      toolDef.textured ? 'url(#pencil-graphite)' : undefined
+                    }
+                  />
+                );
+              })}
+            </g>
+          ) : null
         }
       >
         <PaperEditorOverlay
@@ -937,6 +1150,13 @@ export const DeskLayout: React.FC = () => {
           tapeEditor={tapeEditor}
           onStartDragEndpoint={handleStartTapeEndpoint}
           onStartMoveBody={handleStartTapeMoveBody}
+        />
+        <MarkerTextOverlay
+          markerEditor={markerEditor}
+          isDraggingText={isDraggingText}
+          onStartDragText={handleStartDragText}
+          onStartResizeText={handleStartResizeText}
+          onStartRotateText={handleStartRotateText}
         />
       </NotebookSpread>
 
@@ -1014,6 +1234,38 @@ export const DeskLayout: React.FC = () => {
         onCancel={cancelTape}
         onCommitTape={commitTape}
         onSelectEndStyle={setTapeEndStyle}
+      />
+
+      {/* Marker Drawer (Tools & Tool-Specific Font Picker) */}
+      <MarkerDrawer
+        markerEditor={markerEditor}
+        onClose={closeMarkerDrawer}
+        onSelectTool={selectMarkerToolInDrawer}
+        onBackToTools={backToMarkerToolsInDrawer}
+        onSelectFont={selectMarkerFont}
+      />
+
+      {/* Marker Text Input Modal (Marker_2) */}
+      <MarkerTextModal
+        open={markerEditor.active && markerEditor.textModalOpen}
+        initialText={markerEditor.draftText?.text ?? ''}
+        onCancel={cancelTextModal}
+        onConfirm={confirmTextModal}
+      />
+
+      {/* Marker Editing Mode Chrome (Persistent Marker tab, Color slider, Trash, Mode dock) */}
+      <MarkerChrome
+        markerEditor={markerEditor}
+        isOverTrash={isOverTrash}
+        onBackOrUndo={handleMarkerBackOrUndo}
+        onToggleMarkerDrawer={toggleMarkerDrawer}
+        onPickMode={pickMarkerMode}
+        onChangeColor={setMarkerColor}
+        onEditText={openTextModal}
+        onDiscardText={discardDraftText}
+        onCommitText={commitMarkerText}
+        onCommitStrokes={commitMarkerStrokes}
+        onCancel={cancelMarkerMode}
       />
 
       {/* Top-Right Subtle Utility Cluster (Clear Page + Undo/Redo on desk + Sound Mute toggle) */}

@@ -15,15 +15,9 @@ interface DrawerPanelProps {
 }
 
 const COMING_SOON_COPY: Record<
-  Exclude<SidebarTabId, 'paper' | 'tape'>,
+  'inventory',
   { title: string; subtitle: string; badge: string }
 > = {
-  marker: {
-    title: 'Markers & Pens',
-    subtitle:
-      'Cozy brush pens, fine liners, and pastel highlighters for doodles and notes are drying on the studio shelf.',
-    badge: 'Coming Soon',
-  },
   inventory: {
     title: 'Oddities & Keepsakes',
     subtitle:
@@ -196,13 +190,13 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                     className="inline-block px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider text-[#1C1B19] mb-4"
                     style={{ backgroundColor: `${activeTabMeta.color}55` }}
                   >
-                    {COMING_SOON_COPY[openTab].badge}
+                    {COMING_SOON_COPY.inventory.badge}
                   </span>
                   <h2 className="font-hand text-3xl mb-2.5 text-[#22201D]">
-                    {COMING_SOON_COPY[openTab].title}
+                    {COMING_SOON_COPY.inventory.title}
                   </h2>
                   <p className="text-sm leading-relaxed text-[#57524A]">
-                    {COMING_SOON_COPY[openTab].subtitle}
+                    {COMING_SOON_COPY.inventory.subtitle}
                   </p>
                   <button
                     type="button"
