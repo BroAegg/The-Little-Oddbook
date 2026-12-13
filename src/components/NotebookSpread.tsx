@@ -1,7 +1,10 @@
 import React from 'react';
-import { NOTEBOOK_METRICS, PageLayer } from '../types/journal';
+import { DEFAULT_TAPE_THICKNESS } from '../data/tapeRegistry';
+import { NOTEBOOK_METRICS, PageLayer, TapeLayer } from '../types/journal';
 import { pieceToSvgPath } from '../utils/polygonMath';
+import { buildTapePath, computeTapeTransform } from '../utils/tapeMath';
 import { getPatternFillUrl, PaperPatternsDefs } from './PaperPatternsDefs';
+import { getTapeFillUrl, TapePatternsDefs } from './TapePatternsDefs';
 
 interface NotebookSpreadProps {
   svgRef: React.RefObject<SVGSVGElement | null>;
@@ -66,6 +69,11 @@ export const NotebookSpread: React.FC<NotebookSpreadProps> = ({
       aria-label="The Little Oddbook spiral notebook spread"
     >
       <PaperPatternsDefs prefix="nb" />
+      <TapePatternsDefs
+        prefix="nb-tape"
+        centeredY={true}
+        thickness={DEFAULT_TAPE_THICKNESS}
+      />
 
       <defs>
         {/* Rounded boundary union clip for both open notebook pages */}
@@ -148,42 +156,80 @@ export const NotebookSpread: React.FC<NotebookSpreadProps> = ({
         />
       </g>
 
-      {/* LAYER 3: Permanent glued layers cleanly clipped to rounded page boundaries */}
+      {/* LAYER 3: Permanent glued layers cleanly clipped to rounded page boundaries
+          Stacking order: Glued Papers -> Washi Tape (above papers) -> Marker strokes (all UNDER spiral rings) */}
       <g clipPath="url(#notebook-pages-clip)" pointerEvents="none">
+        {/* 3A: Glued Paper pieces */}
         {layers.map((layer) => {
-          if (layer.type === 'paper') {
+          if (layer.type !== 'paper') return null;
+          return (
+            <g
+              key={layer.id}
+              transform={`translate(${layer.x}, ${layer.y}) rotate(${layer.rotation})`}
+            >
+              <path
+                d={pieceToSvgPath(layer.vertices, layer.holes)}
+                fillRule="evenodd"
+                fill={getPatternFillUrl(layer.patternId, 'nb')}
+              />
+            </g>
+          );
+        })}
+
+        {/* 3B: Committed Washi Tape strips ABOVE glued papers, still clipped to page bounds & UNDER spiral rings */}
+        {layers
+          .filter((l): l is TapeLayer => l.type === 'tape')
+          .sort((a, b) => a.zIndex - b.zIndex)
+          .map((tape) => {
+            const { length, angleDeg } = computeTapeTransform(
+              tape.start,
+              tape.end
+            );
+            const pathD = buildTapePath(
+              length,
+              tape.thickness,
+              tape.endStyle,
+              tape.endStyle
+            );
             return (
               <g
-                key={layer.id}
-                transform={`translate(${layer.x}, ${layer.y}) rotate(${layer.rotation})`}
+                key={tape.id}
+                transform={`translate(${tape.start.x}, ${tape.start.y}) rotate(${angleDeg})`}
               >
                 <path
-                  d={pieceToSvgPath(layer.vertices, layer.holes)}
-                  fillRule="evenodd"
-                  fill={getPatternFillUrl(layer.patternId, 'nb')}
+                  d={pathD}
+                  fill={getTapeFillUrl(tape.patternId, 'nb-tape')}
+                  opacity="0.91"
+                />
+                {/* Subtle tactile washi tape edge sheen */}
+                <path
+                  d={pathD}
+                  fill="none"
+                  stroke="#FFFFFF"
+                  strokeOpacity="0.22"
+                  strokeWidth="0.9"
                 />
               </g>
             );
-          }
+          })}
 
-          if (layer.type === 'markerStroke') {
-            const d = layer.points
-              .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p.x},${p.y}`)
-              .join(' ');
-            return (
-              <path
-                key={layer.id}
-                d={d}
-                fill="none"
-                stroke={layer.color}
-                strokeWidth={layer.width}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            );
-          }
-
-          return null;
+        {/* 3C: Marker strokes (Phase 3 ready) */}
+        {layers.map((layer) => {
+          if (layer.type !== 'markerStroke') return null;
+          const d = layer.points
+            .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p.x},${p.y}`)
+            .join(' ');
+          return (
+            <path
+              key={layer.id}
+              d={d}
+              fill="none"
+              stroke={layer.color}
+              strokeWidth={layer.width}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          );
         })}
 
         {/* Subtle page stack bottom lip shading across both pages */}

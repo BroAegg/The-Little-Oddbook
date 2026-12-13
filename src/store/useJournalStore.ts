@@ -1,5 +1,9 @@
 import { create } from 'zustand';
 import {
+  DEFAULT_TAPE_THICKNESS,
+  getTapePattern,
+} from '../data/tapeRegistry';
+import {
   createDefaultBook,
   journalStorage,
 } from '../services/journalStorage';
@@ -15,6 +19,9 @@ import {
   PenPath,
   Point,
   SidebarTabId,
+  TapeEditorSession,
+  TapeEndStyle,
+  TapeLayer,
 } from '../types/journal';
 import { generateId, nowIso } from '../utils/id';
 import {
@@ -59,6 +66,16 @@ function createEmptyEditor(): PaperEditorSession {
     penPath: createEmptyPenPath(),
     cutMode: 'pen',
     history: [],
+  };
+}
+
+function createEmptyTapeEditor(endStyle: TapeEndStyle = 'straight'): TapeEditorSession {
+  return {
+    active: false,
+    patternId: 'lime-gingham',
+    endStyle,
+    draft: null,
+    isPulling: false,
   };
 }
 
@@ -124,6 +141,7 @@ interface JournalStore {
   openTab: SidebarTabId | null;
   muted: boolean;
   editor: PaperEditorSession;
+  tapeEditor: TapeEditorSession;
   toastMessage: string | null;
 
   // Async storage hydration
@@ -170,9 +188,19 @@ interface JournalStore {
   finishGlueStroke: () => void;
   commitSettlingPiece: () => void;
 
-  // Cancel & Back/Undo
+  // Cancel & Back/Undo (Paper)
   handleCancel: () => void;
   handleBackOrUndo: () => void;
+
+  // Tape editor lifecycle
+  startTapeMode: (patternId: string) => void;
+  beginPullTape: (start: Point) => void;
+  updateTapeDraftEndpoints: (start: Point, end: Point) => void;
+  finishPullTape: () => void;
+  setTapeEndStyle: (endStyle: TapeEndStyle) => void;
+  commitTape: () => void;
+  cancelTape: () => void;
+  handleTapeBackOrUndo: () => void;
 }
 
 const initialBook = createDefaultBook(5);
@@ -190,6 +218,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
   openTab: null,
   muted: false,
   editor: createEmptyEditor(),
+  tapeEditor: createEmptyTapeEditor(),
   toastMessage: null,
 
   hydrate: async () => {
@@ -979,5 +1008,183 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
 
     sfx.playTap();
     set({ editor: createEmptyEditor(), toastMessage: null });
+  },
+
+  startTapeMode: (patternId) => {
+    sfx.playPaperRustle();
+    const prevEndStyle = get().tapeEditor.endStyle;
+    set({
+      openTab: null,
+      toastMessage: null,
+      editor: createEmptyEditor(),
+      tapeEditor: {
+        active: true,
+        patternId,
+        endStyle: prevEndStyle,
+        draft: null,
+        isPulling: false,
+      },
+    });
+  },
+
+  beginPullTape: (start) => {
+    const { tapeEditor } = get();
+    if (!tapeEditor.active) return;
+    const def = getTapePattern(tapeEditor.patternId);
+    set({
+      tapeEditor: {
+        ...tapeEditor,
+        isPulling: true,
+        draft: {
+          patternId: tapeEditor.patternId,
+          start: { x: start.x, y: start.y },
+          end: { x: start.x, y: start.y },
+          thickness: def.defaultThickness ?? DEFAULT_TAPE_THICKNESS,
+          endStyle: tapeEditor.endStyle,
+        },
+      },
+    });
+  },
+
+  updateTapeDraftEndpoints: (start, end) => {
+    set((s) => {
+      if (!s.tapeEditor.draft) return s;
+      return {
+        tapeEditor: {
+          ...s.tapeEditor,
+          draft: {
+            ...s.tapeEditor.draft,
+            start: { x: start.x, y: start.y },
+            end: { x: end.x, y: end.y },
+          },
+        },
+      };
+    });
+  },
+
+  finishPullTape: () => {
+    const { tapeEditor } = get();
+    if (!tapeEditor.active || !tapeEditor.draft) return;
+    const { start, end } = tapeEditor.draft;
+    const len = Math.hypot(end.x - start.x, end.y - start.y);
+
+    if (len < 16) {
+      // Ignore accidental micro-taps
+      set({
+        tapeEditor: {
+          ...tapeEditor,
+          isPulling: false,
+          draft: null,
+        },
+      });
+      return;
+    }
+
+    if (tapeEditor.isPulling) {
+      sfx.playTapeTear();
+    }
+
+    set({
+      tapeEditor: {
+        ...tapeEditor,
+        isPulling: false,
+      },
+    });
+  },
+
+  setTapeEndStyle: (endStyle) => {
+    sfx.playTap();
+    set((s) => ({
+      tapeEditor: {
+        ...s.tapeEditor,
+        endStyle,
+        draft: s.tapeEditor.draft
+          ? { ...s.tapeEditor.draft, endStyle }
+          : null,
+      },
+    }));
+  },
+
+  commitTape: () => {
+    const state = get();
+    const { tapeEditor, spreads, currentSpreadIndex, pastSpreads } = state;
+    if (!tapeEditor.active || !tapeEditor.draft) return;
+
+    const { start, end, thickness, endStyle, patternId } = tapeEditor.draft;
+    if (Math.hypot(end.x - start.x, end.y - start.y) < 12) return;
+
+    const activeSpread = spreads[currentSpreadIndex];
+    const maxTapeZ = (activeSpread?.layers ?? []).reduce((max, layer) => {
+      if (layer.type === 'tape') return Math.max(max, layer.zIndex);
+      return max;
+    }, 9);
+
+    const ts = nowIso();
+    const newTape: TapeLayer = {
+      id: generateId(),
+      type: 'tape',
+      kind: 'tape',
+      patternId,
+      start: { x: start.x, y: start.y },
+      end: { x: end.x, y: end.y },
+      thickness,
+      endStyle,
+      zIndex: maxTapeZ + 1,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+
+    const nextPast = [...pastSpreads, spreads].slice(-40);
+    const nextSpreads = spreads.map((sp, idx) =>
+      idx === currentSpreadIndex
+        ? { ...sp, layers: [...sp.layers, newTape], updatedAt: ts }
+        : sp
+    );
+
+    sfx.playTapePress();
+
+    set({
+      spreads: nextSpreads,
+      pastSpreads: nextPast,
+      futureSpreads: [],
+      bookUpdatedAt: ts,
+      tapeEditor: createEmptyTapeEditor(tapeEditor.endStyle),
+    });
+
+    queueBookSave(
+      buildBookFromState({ ...state, spreads: nextSpreads }, ts)
+    );
+  },
+
+  cancelTape: () => {
+    const { tapeEditor } = get();
+    if (!tapeEditor.active) return;
+    sfx.playTap();
+    set({
+      tapeEditor: createEmptyTapeEditor(tapeEditor.endStyle),
+      toastMessage: null,
+    });
+  },
+
+  handleTapeBackOrUndo: () => {
+    const { tapeEditor } = get();
+    if (!tapeEditor.active) return;
+    sfx.playTap();
+
+    if (tapeEditor.draft) {
+      set({
+        tapeEditor: {
+          ...tapeEditor,
+          draft: null,
+          isPulling: false,
+        },
+      });
+      return;
+    }
+
+    set({
+      tapeEditor: createEmptyTapeEditor(tapeEditor.endStyle),
+      toastMessage: null,
+    });
   },
 }));

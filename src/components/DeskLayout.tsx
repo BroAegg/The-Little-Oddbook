@@ -9,6 +9,7 @@ import {
   getWorldPolygon,
   polygonCentroid,
 } from '../utils/polygonMath';
+import { snapTapeEndPoint } from '../utils/tapeMath';
 import { sfx } from '../utils/soundEffects';
 import { DrawerPanel } from './DrawerPanel';
 import { EditorChrome } from './EditorChrome';
@@ -27,6 +28,8 @@ import {
   PEN_CLOSE_SNAP_RADIUS,
 } from './PaperEditorOverlay';
 import { SidebarTabs } from './SidebarTabs';
+import { TapeChrome } from './TapeChrome';
+import { TapeEditorOverlay } from './TapeEditorOverlay';
 
 type ActiveInteraction =
   | {
@@ -91,6 +94,23 @@ type ActiveInteraction =
     }
   | {
       kind: 'glue-scribble';
+    }
+  | {
+      kind: 'tape-pull';
+      anchorStart: Point;
+      lastSvg: Point;
+    }
+  | {
+      kind: 'tape-drag-endpoint';
+      which: 'start' | 'end';
+      fixedOther: Point;
+      lastSvg: Point;
+    }
+  | {
+      kind: 'tape-move-body';
+      startSvg: Point;
+      origStart: Point;
+      origEnd: Point;
     };
 
 function isPointInTrashCorner(clientX: number, clientY: number): boolean {
@@ -115,6 +135,7 @@ export const DeskLayout: React.FC = () => {
     openTab,
     muted,
     editor,
+    tapeEditor,
     toastMessage,
     toggleTab,
     closeDrawer,
@@ -148,7 +169,17 @@ export const DeskLayout: React.FC = () => {
     commitSettlingPiece,
     handleCancel,
     handleBackOrUndo,
+    startTapeMode,
+    beginPullTape,
+    updateTapeDraftEndpoints,
+    finishPullTape,
+    setTapeEndStyle,
+    commitTape,
+    cancelTape,
+    handleTapeBackOrUndo,
   } = useJournalStore();
+
+  const isAnyEditorActive = editor.active || tapeEditor.active;
 
   const currentSpread = spreads[currentSpreadIndex] ?? spreads[0];
 
@@ -159,20 +190,22 @@ export const DeskLayout: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [toastMessage, clearToast]);
 
-  // Global keyboard shortcuts (Undo / Redo / Escape / Enter to Cut)
+  // Global keyboard shortcuts (Undo / Redo / Escape / Enter to Cut or Tape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (editor.active) {
           handleBackOrUndo();
+        } else if (tapeEditor.active) {
+          handleTapeBackOrUndo();
         } else if (e.shiftKey) {
           redoSpread();
         } else {
           undoSpread();
         }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
-        if (!editor.active) {
+        if (!editor.active && !tapeEditor.active) {
           e.preventDefault();
           redoSpread();
         }
@@ -181,15 +214,21 @@ export const DeskLayout: React.FC = () => {
           closeDrawer();
         } else if (editor.active) {
           handleCancel();
+        } else if (tapeEditor.active) {
+          cancelTape();
         }
-      } else if (
-        e.key === 'Enter' &&
-        editor.active &&
-        editor.tool === 'cut' &&
-        editor.penPath.anchors.length >= 2
-      ) {
-        e.preventDefault();
-        applyCut();
+      } else if (e.key === 'Enter') {
+        if (
+          editor.active &&
+          editor.tool === 'cut' &&
+          editor.penPath.anchors.length >= 2
+        ) {
+          e.preventDefault();
+          applyCut();
+        } else if (tapeEditor.active && tapeEditor.draft && !tapeEditor.isPulling) {
+          e.preventDefault();
+          commitTape();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -198,10 +237,16 @@ export const DeskLayout: React.FC = () => {
     editor.active,
     editor.tool,
     editor.penPath.anchors.length,
+    tapeEditor.active,
+    tapeEditor.draft,
+    tapeEditor.isPulling,
     openTab,
     handleBackOrUndo,
+    handleTapeBackOrUndo,
     handleCancel,
+    cancelTape,
     applyCut,
+    commitTape,
     undoSpread,
     redoSpread,
     closeDrawer,
@@ -416,9 +461,55 @@ export const DeskLayout: React.FC = () => {
     [setPenPath]
   );
 
+  // Tape fine-tuning handlers (drag endpoint or drag middle strip body)
+  const handleStartTapeEndpoint = useCallback(
+    (which: 'start' | 'end', e: React.PointerEvent) => {
+      const draft = useJournalStore.getState().tapeEditor.draft;
+      if (!draft) return;
+      const svgPt = clientToSvg(e.clientX, e.clientY);
+      captureSvgPointer(e);
+      interactionRef.current = {
+        kind: 'tape-drag-endpoint',
+        which,
+        fixedOther: which === 'start' ? { ...draft.end } : { ...draft.start },
+        lastSvg: svgPt,
+      };
+    },
+    [clientToSvg]
+  );
+
+  const handleStartTapeMoveBody = useCallback(
+    (e: React.PointerEvent) => {
+      const draft = useJournalStore.getState().tapeEditor.draft;
+      if (!draft) return;
+      const svgPt = clientToSvg(e.clientX, e.clientY);
+      captureSvgPointer(e);
+      interactionRef.current = {
+        kind: 'tape-move-body',
+        startSvg: svgPt,
+        origStart: { ...draft.start },
+        origEnd: { ...draft.end },
+      };
+    },
+    [clientToSvg]
+  );
+
   const handleSvgPointerDown: React.PointerEventHandler<SVGSVGElement> = (e) => {
-    if (!editor.active) return;
     const svgPt = clientToSvg(e.clientX, e.clientY);
+
+    // TAPE MODE: press anywhere on desk/notebook to anchor & pull a fresh strip
+    if (tapeEditor.active) {
+      captureSvgPointer(e);
+      beginPullTape(svgPt);
+      interactionRef.current = {
+        kind: 'tape-pull',
+        anchorStart: svgPt,
+        lastSvg: svgPt,
+      };
+      return;
+    }
+
+    if (!editor.active) return;
     setPointerSvgPos(svgPt);
 
     if (editor.isScribblingGlue && !editor.settlingPieceId) {
@@ -518,7 +609,7 @@ export const DeskLayout: React.FC = () => {
   };
 
   const handleSvgPointerMove: React.PointerEventHandler<SVGSVGElement> = (e) => {
-    if (!editor.active) return;
+    if (!editor.active && !tapeEditor.active) return;
     const svgPt = clientToSvg(e.clientX, e.clientY);
 
     if (
@@ -710,6 +801,52 @@ export const DeskLayout: React.FC = () => {
         appendGlueStrokePoint(svgPt);
         break;
       }
+
+      case 'tape-pull': {
+        const stepDist = Math.hypot(
+          svgPt.x - act.lastSvg.x,
+          svgPt.y - act.lastSvg.y
+        );
+        if (stepDist > 1.5) {
+          sfx.playTapeUnroll(stepDist);
+          act.lastSvg = svgPt;
+        }
+        const nextEnd = e.shiftKey
+          ? snapTapeEndPoint(act.anchorStart, svgPt, 15)
+          : svgPt;
+        updateTapeDraftEndpoints(act.anchorStart, nextEnd);
+        break;
+      }
+
+      case 'tape-drag-endpoint': {
+        const stepDist = Math.hypot(
+          svgPt.x - act.lastSvg.x,
+          svgPt.y - act.lastSvg.y
+        );
+        if (stepDist > 2) {
+          sfx.playTapeUnroll(stepDist * 0.7);
+          act.lastSvg = svgPt;
+        }
+        const adjusted = e.shiftKey
+          ? snapTapeEndPoint(act.fixedOther, svgPt, 15)
+          : svgPt;
+        if (act.which === 'start') {
+          updateTapeDraftEndpoints(adjusted, act.fixedOther);
+        } else {
+          updateTapeDraftEndpoints(act.fixedOther, adjusted);
+        }
+        break;
+      }
+
+      case 'tape-move-body': {
+        const dx = svgPt.x - act.startSvg.x;
+        const dy = svgPt.y - act.startSvg.y;
+        updateTapeDraftEndpoints(
+          { x: act.origStart.x + dx, y: act.origStart.y + dy },
+          { x: act.origEnd.x + dx, y: act.origEnd.y + dy }
+        );
+        break;
+      }
     }
   };
 
@@ -737,6 +874,8 @@ export const DeskLayout: React.FC = () => {
       }
     } else if (act.kind === 'glue-scribble') {
       finishGlueStroke();
+    } else if (act.kind === 'tape-pull') {
+      finishPullTape();
     }
   };
 
@@ -794,16 +933,22 @@ export const DeskLayout: React.FC = () => {
           onTogglePenAnchorSmooth={handleTogglePenAnchorSmooth}
           onCommitSettling={commitSettlingPiece}
         />
+        <TapeEditorOverlay
+          tapeEditor={tapeEditor}
+          onStartDragEndpoint={handleStartTapeEndpoint}
+          onStartMoveBody={handleStartTapeMoveBody}
+        />
       </NotebookSpread>
 
       {/* Main Desk Mode Chrome: 4 Left Bookmark Tabs + Page Navigation */}
-      {!editor.active && (
+      {!isAnyEditorActive && (
         <>
           <SidebarTabs openTab={openTab} onSelectTab={toggleTab} />
           <DrawerPanel
             openTab={openTab}
             onClose={closeDrawer}
             onSelectPaper={spawnPaper}
+            onSelectTape={startTapeMode}
           />
 
           {/* Unobtrusive multi-page navigation pill at bottom center */}
@@ -862,9 +1007,18 @@ export const DeskLayout: React.FC = () => {
         onClearPenPath={clearPenPath}
       />
 
+      {/* Tape Editing Mode Chrome */}
+      <TapeChrome
+        tapeEditor={tapeEditor}
+        onBackOrUndo={handleTapeBackOrUndo}
+        onCancel={cancelTape}
+        onCommitTape={commitTape}
+        onSelectEndStyle={setTapeEndStyle}
+      />
+
       {/* Top-Right Subtle Utility Cluster (Clear Page + Undo/Redo on desk + Sound Mute toggle) */}
       <div className="fixed top-3.5 right-3.5 sm:top-5 sm:right-5 z-30 flex items-center gap-1.5">
-        {!editor.active && currentSpread.layers.length > 0 && (
+        {!isAnyEditorActive && currentSpread.layers.length > 0 && (
           <button
             type="button"
             onClick={clearCurrentSpread}
@@ -876,7 +1030,7 @@ export const DeskLayout: React.FC = () => {
           </button>
         )}
 
-        {!editor.active && (pastSpreads.length > 0 || futureSpreads.length > 0) && (
+        {!isAnyEditorActive && (pastSpreads.length > 0 || futureSpreads.length > 0) && (
           <div className="flex items-center bg-[#FDF8E7]/80 border border-[#333330]/12 rounded-full p-0.5 shadow-xs">
             <button
               type="button"

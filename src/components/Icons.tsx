@@ -295,3 +295,61 @@ export const RotateHandleIcon: React.FC<IconProps> = ({ className, size = 14 }) 
     />
   </svg>
 );
+
+/** Straight cut tape ends icon (=) matching Tape_2 bottom-right dock */
+export const TapeStraightIcon: React.FC<IconProps> = ({ className, size = 34 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 40 36"
+    fill="none"
+    className={className}
+    aria-hidden="true"
+  >
+    <line
+      x1="7"
+      y1="13"
+      x2="33"
+      y2="13"
+      stroke="#1A1A18"
+      strokeWidth="4.6"
+      strokeLinecap="round"
+    />
+    <line
+      x1="7"
+      y1="23"
+      x2="33"
+      y2="23"
+      stroke="#1A1A18"
+      strokeWidth="4.6"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+/** Zigzag / dispenser-torn tape ends icon (^^) matching Tape_3 bottom-right dock */
+export const TapeZigzagIcon: React.FC<IconProps> = ({ className, size = 36 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 44 36"
+    fill="none"
+    className={className}
+    aria-hidden="true"
+  >
+    <path
+      d="M5 15.5L13.5 7.5L22 15.5L30.5 7.5L39 15.5"
+      stroke="#1A1A18"
+      strokeWidth="4.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M5 27.5L13.5 19.5L22 27.5L30.5 19.5L39 27.5"
+      stroke="#1A1A18"
+      strokeWidth="4.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);

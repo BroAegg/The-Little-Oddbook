@@ -1,30 +1,27 @@
 import React from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { PAPER_REGISTRY } from '../data/paperRegistry';
+import { TAPE_REGISTRY } from '../data/tapeRegistry';
 import { SidebarTabId } from '../types/journal';
 import { getPatternFillUrl, PaperPatternsDefs } from './PaperPatternsDefs';
 import { SIDEBAR_TABS } from './SidebarTabs';
+import { getTapeFillUrl, TapePatternsDefs } from './TapePatternsDefs';
 
 interface DrawerPanelProps {
   openTab: SidebarTabId | null;
   onClose: () => void;
   onSelectPaper: (patternId: string) => void;
+  onSelectTape: (patternId: string) => void;
 }
 
 const COMING_SOON_COPY: Record<
-  Exclude<SidebarTabId, 'paper'>,
+  Exclude<SidebarTabId, 'paper' | 'tape'>,
   { title: string; subtitle: string; badge: string }
 > = {
   marker: {
     title: 'Markers & Pens',
     subtitle:
       'Cozy brush pens, fine liners, and pastel highlighters for doodles and notes are drying on the studio shelf.',
-    badge: 'Coming Soon',
-  },
-  tape: {
-    title: 'Washi Tape',
-    subtitle:
-      'Translucent patterned masking tapes with torn edges to layer over your oddbook spreads.',
     badge: 'Coming Soon',
   },
   inventory: {
@@ -35,10 +32,19 @@ const COMING_SOON_COPY: Record<
   },
 };
 
+/** Natural vertical position for the attached tab on the right edge of each drawer */
+const TAB_TOP_OFFSET: Record<SidebarTabId, string> = {
+  paper: '0px',
+  marker: 'calc(23.5vh - 18px)',
+  tape: 'calc(47vh - 36px)',
+  inventory: 'calc(70.5vh - 54px)',
+};
+
 export const DrawerPanel: React.FC<DrawerPanelProps> = ({
   openTab,
   onClose,
   onSelectPaper,
+  onSelectTape,
 }) => {
   const activeTabMeta = SIDEBAR_TABS.find((t) => t.id === openTab);
 
@@ -69,12 +75,13 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
             style={{ backgroundColor: activeTabMeta.color }}
             aria-label={`${activeTabMeta.label} drawer`}
           >
-            {/* Attached Bookmark Tab sticking out from top-right of drawer (Mockup 2) */}
+            {/* Attached Bookmark Tab aligned to its vertical bookmark slot (Mockup 2 & Tape_1) */}
             <button
               type="button"
               onClick={onClose}
               title={`Close ${activeTabMeta.label} drawer`}
-              className="absolute top-0 -right-[56px] w-[57px] h-[23.5vh] min-h-[146px] max-h-[210px] cursor-pointer focus:outline-none"
+              style={{ top: TAB_TOP_OFFSET[openTab] }}
+              className="absolute -right-[56px] w-[57px] h-[23.5vh] min-h-[146px] max-h-[210px] cursor-pointer focus:outline-none"
             >
               <svg
                 viewBox="0 0 60 185"
@@ -101,7 +108,6 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
             {/* Drawer interior */}
             {openTab === 'paper' ? (
               <div className="w-full h-full overflow-y-auto px-7 sm:px-9 py-9 sm:py-11">
-                {/* Hidden SVG pattern defs scoped to swatch grid */}
                 <svg width="0" height="0" className="absolute" aria-hidden="true">
                   <PaperPatternsDefs prefix="swatch" />
                 </svg>
@@ -132,9 +138,52 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                           fill={getPatternFillUrl(pattern.id, 'swatch')}
                         />
                       </svg>
-                      {/* Subtle hover paper name ribbon */}
                       <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-[#1F1D1A]/75 text-[#FDF8E7] text-xs font-medium py-1.5 px-2 text-center opacity-0 group-hover:opacity-100 transition-opacity duration-150">
                         {pattern.name}
+                      </span>
+                    </motion.button>
+                  ))}
+                </div>
+              </div>
+            ) : openTab === 'tape' ? (
+              <div className="w-full h-full overflow-y-auto px-8 sm:px-11 py-10 sm:py-12">
+                <svg width="0" height="0" className="absolute" aria-hidden="true">
+                  <TapePatternsDefs
+                    prefix="tape-swatch"
+                    centeredY={false}
+                    thickness={64}
+                  />
+                </svg>
+
+                <div className="flex flex-col gap-8 sm:gap-10 max-w-[440px]">
+                  {TAPE_REGISTRY.map((tape) => (
+                    <motion.button
+                      key={tape.id}
+                      type="button"
+                      onClick={() => onSelectTape(tape.id)}
+                      whileHover={{ scale: 1.025, x: 4 }}
+                      whileTap={{ scale: 0.985 }}
+                      transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                      title={tape.name}
+                      aria-label={`Choose ${tape.name} tape`}
+                      className="group relative w-full h-[66px] sm:h-[74px] overflow-hidden bg-[#FDF8E7] shadow-[0_3px_10px_rgba(12,68,36,0.18)] hover:shadow-[0_8px_18px_rgba(12,68,36,0.26)] cursor-pointer focus:outline-none focus:ring-3 focus:ring-[#FDF8E7]"
+                    >
+                      <svg
+                        viewBox="0 0 420 64"
+                        preserveAspectRatio="xMinYMid slice"
+                        className="w-full h-full block"
+                        aria-hidden="true"
+                      >
+                        <rect
+                          x="0"
+                          y="0"
+                          width="420"
+                          height="64"
+                          fill={getTapeFillUrl(tape.id, 'tape-swatch')}
+                        />
+                      </svg>
+                      <span className="pointer-events-none absolute right-2 bottom-1.5 rounded bg-[#1F1D1A]/75 text-[#FDF8E7] text-[11px] font-medium py-0.5 px-2 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
+                        {tape.name}
                       </span>
                     </motion.button>
                   ))}
