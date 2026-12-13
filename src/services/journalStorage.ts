@@ -117,20 +117,58 @@ function normalizeLayer(raw: unknown, fallbackTs: string): PageLayer | null {
   }
 
   if (
-    obj.type === 'markerStroke' &&
+    (obj.type === 'markerStroke' || obj.kind === 'markerStroke') &&
     typeof obj.color === 'string' &&
-    typeof obj.width === 'number' &&
     Array.isArray(obj.points)
   ) {
+    const tool =
+      obj.tool === 'pen' || obj.tool === 'pencil' ? obj.tool : 'marker';
+    const strokeWidth =
+      typeof obj.strokeWidth === 'number'
+        ? obj.strokeWidth
+        : typeof obj.width === 'number'
+        ? obj.width
+        : 14;
     return {
       id,
       type: 'markerStroke',
+      kind: 'markerStroke',
+      tool,
       color: obj.color,
-      width: obj.width,
+      strokeWidth,
       points: obj.points.map((p) => ({
         x: Number((p as { x?: number }).x ?? 0),
         y: Number((p as { y?: number }).y ?? 0),
       })),
+      zIndex: typeof obj.zIndex === 'number' ? obj.zIndex : 30,
+      createdAt,
+      updatedAt,
+    };
+  }
+
+  if (
+    (obj.type === 'markerText' || obj.kind === 'markerText') &&
+    typeof obj.text === 'string' &&
+    typeof obj.fontFamily === 'string' &&
+    typeof obj.color === 'string' &&
+    typeof obj.x === 'number' &&
+    typeof obj.y === 'number'
+  ) {
+    const tool =
+      obj.tool === 'pen' || obj.tool === 'pencil' ? obj.tool : 'marker';
+    return {
+      id,
+      type: 'markerText',
+      kind: 'markerText',
+      text: obj.text,
+      tool,
+      fontFamily: obj.fontFamily,
+      color: obj.color,
+      x: obj.x,
+      y: obj.y,
+      fontSize: typeof obj.fontSize === 'number' ? obj.fontSize : 32,
+      rotation: typeof obj.rotation === 'number' ? obj.rotation : 0,
+      zIndex: typeof obj.zIndex === 'number' ? obj.zIndex : 30,
       createdAt,
       updatedAt,
     };
@@ -256,7 +294,8 @@ export class LocalJournalStorageAdapter implements JournalStorageAdapter {
           return parsed;
         }
       }
-    } catch {
+    } catch (err) {
+      console.error('[journalStorage] Failed to load book:', err);
       return null;
     }
 
@@ -273,8 +312,8 @@ export class LocalJournalStorageAdapter implements JournalStorageAdapter {
         schemaVersion: 2,
       };
       storage.setItem(BOOK_STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // Ignore quota or privacy-mode storage errors
+    } catch (err) {
+      console.error('[journalStorage] Failed to save book:', err);
     }
   }
 

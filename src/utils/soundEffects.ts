@@ -6,6 +6,7 @@ class SoundEngine {
   private muted = false;
   private lastGlueBrushTime = 0;
   private lastTapeUnrollTime = 0;
+  private lastMarkerDrawTime = 0;
 
   public setMuted(muted: boolean) {
     this.muted = muted;
@@ -360,6 +361,51 @@ class SoundEngine {
     oGain.connect(ctx.destination);
     osc.start(now);
     osc.stop(now + 0.1);
+  }
+
+  /** Gentle procedural ink/graphite stroke cue modulated by tool & speed */
+  public playMarkerDraw(tool: 'marker' | 'pen' | 'pencil', speedPx = 6) {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const clamped = Math.max(1, Math.min(30, speedPx));
+    const minInterval = tool === 'pencil' ? 52 : tool === 'marker' ? 75 : 64;
+    const nowMs = performance.now();
+    if (nowMs - this.lastMarkerDrawTime < minInterval) return;
+    this.lastMarkerDrawTime = nowMs;
+
+    const now = ctx.currentTime;
+    const dur = tool === 'marker' ? 0.065 : 0.048;
+    const noise = ctx.createBufferSource();
+    noise.buffer = this.createNoiseBuffer(ctx, dur);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    if (tool === 'marker') {
+      // Soft warm felt-tip glide
+      filter.frequency.setValueAtTime(680 + clamped * 16 + Math.random() * 140, now);
+      filter.Q.value = 3.2;
+    } else if (tool === 'pen') {
+      // Crisp fine ballpoint scratch
+      filter.frequency.setValueAtTime(2400 + clamped * 40 + Math.random() * 350, now);
+      filter.Q.value = 2.6;
+    } else {
+      // Grainy organic pencil graphite whisper
+      filter.frequency.setValueAtTime(1450 + clamped * 28 + Math.random() * 520, now);
+      filter.Q.value = 1.6;
+    }
+
+    const baseVol = tool === 'marker' ? 0.042 : tool === 'pen' ? 0.032 : 0.055;
+    const vol = Math.min(0.085, baseVol + clamped * 0.0012);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    noise.start(now);
+    noise.stop(now + dur + 0.005);
   }
 
   /** Soft UI tap */

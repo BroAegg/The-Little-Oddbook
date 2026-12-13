@@ -9,6 +9,10 @@ export type PaperToolId = 'glue' | 'cut' | 'crop';
 
 export type TapeEndStyle = 'straight' | 'zigzag';
 
+export type MarkerToolId = 'marker' | 'pen' | 'pencil';
+
+export type MarkerMode = 'text' | 'draw';
+
 export interface PaperPatternDef {
   id: string;
   name: string;
@@ -67,9 +71,27 @@ export interface GluedPaperLayer extends EntityTimestamps {
 export interface MarkerStrokeLayer extends EntityTimestamps {
   id: string; // UUID
   type: 'markerStroke';
+  kind: 'markerStroke';
+  tool: MarkerToolId;
   color: string;
-  width: number;
+  strokeWidth: number;
   points: Point[];
+  zIndex: number;
+}
+
+export interface MarkerTextLayer extends EntityTimestamps {
+  id: string; // UUID
+  type: 'markerText';
+  kind: 'markerText';
+  text: string;
+  tool: MarkerToolId;
+  fontFamily: string;
+  color: string;
+  x: number;
+  y: number;
+  fontSize: number;
+  rotation: number;
+  zIndex: number;
 }
 
 export interface TapeLayer extends EntityTimestamps {
@@ -97,6 +119,7 @@ export interface MemorabiliaLayer extends EntityTimestamps {
 export type PageLayer =
   | GluedPaperLayer
   | MarkerStrokeLayer
+  | MarkerTextLayer
   | TapeLayer
   | MemorabiliaLayer;
 
@@ -188,6 +211,46 @@ export interface TapeEditorSession {
   endStyle: TapeEndStyle;
   draft: TapeDraft | null;
   isPulling: boolean;
+}
+
+export interface MarkerTextDraft {
+  text: string;
+  tool: MarkerToolId;
+  fontFamily: string;
+  color: string;
+  x: number;
+  y: number;
+  fontSize: number;
+  rotation: number;
+}
+
+export interface MarkerStrokeDraft {
+  id: string;
+  tool: MarkerToolId;
+  color: string;
+  strokeWidth: number;
+  points: Point[];
+}
+
+export interface MarkerEditorSession {
+  active: boolean;
+  /** null while user has opened the Marker drawer for the first time ("pick mode first") */
+  mode: MarkerMode | null;
+  tool: MarkerToolId;
+  color: string;
+  /** Whether the left Marker drawer is currently slid open during Marker Editing Mode */
+  drawerOpen: boolean;
+  /** Sub-view inside the Marker drawer: 3 writing tools vs Font List (Text Mode only) */
+  drawerView: 'tools' | 'fonts';
+  /** Active font picker tool when drawerView === 'fonts' */
+  fontPickerTool: MarkerToolId;
+  /** Text mode modal visibility */
+  textModalOpen: boolean;
+  draftText: MarkerTextDraft | null;
+  /** Draw mode live strokes before clicking Oke */
+  draftStrokes: MarkerStrokeDraft[];
+  /** Trigger counter to gently pulse "pick mode first" when user clicks a tool before choosing mode */
+  modeHintPulse: number;
 }
 
 export interface NotebookMetrics {
