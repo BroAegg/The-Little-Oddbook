@@ -5,6 +5,7 @@ class SoundEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
   private lastGlueBrushTime = 0;
+  private lastTapeUnrollTime = 0;
 
   public setMuted(muted: boolean) {
     this.muted = muted;
@@ -256,6 +257,109 @@ class SoundEngine {
     gain.connect(ctx.destination);
     noise.start(now);
     noise.stop(now + 0.22);
+  }
+
+  /** Soft adhesive tape-unrolling whisper/crackle modulated gently by pull speed */
+  public playTapeUnroll(speedPx = 6) {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const clampedSpeed = Math.max(1, Math.min(35, speedPx));
+    const minInterval = Math.max(42, 105 - clampedSpeed * 1.8);
+    const nowMs = performance.now();
+    if (nowMs - this.lastTapeUnrollTime < minInterval) return;
+    this.lastTapeUnrollTime = nowMs;
+
+    const now = ctx.currentTime;
+    const dur = 0.055;
+    const noise = ctx.createBufferSource();
+    noise.buffer = this.createNoiseBuffer(ctx, dur);
+
+    // Subtle adhesive sticky-peel high-bandpass whisper
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(
+      2600 + clampedSpeed * 55 + Math.random() * 450,
+      now
+    );
+    bp.Q.value = 2.4;
+
+    const vol = Math.min(0.085, 0.028 + clampedSpeed * 0.0018);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    noise.connect(bp);
+    bp.connect(gain);
+    gain.connect(ctx.destination);
+    noise.start(now);
+    noise.stop(now + dur + 0.005);
+  }
+
+  /** Crisp soft washi tape tear/rip on release */
+  public playTapeTear() {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = this.createNoiseBuffer(ctx, 0.12);
+
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1900, now);
+    bp.frequency.exponentialRampToValueAtTime(3800, now + 0.09);
+    bp.Q.value = 1.3;
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.14, now + 0.014);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+
+    noise.connect(bp);
+    bp.connect(gain);
+    gain.connect(ctx.destination);
+    noise.start(now);
+    noise.stop(now + 0.12);
+  }
+
+  /** Gentle tactile press-down when committing washi tape onto the page */
+  public playTapePress() {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = this.createNoiseBuffer(ctx, 0.13);
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(1200, now);
+    lp.frequency.exponentialRampToValueAtTime(520, now + 0.12);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.095, now + 0.025);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.125);
+
+    noise.connect(lp);
+    lp.connect(gain);
+    gain.connect(ctx.destination);
+    noise.start(now);
+    noise.stop(now + 0.13);
+
+    // Warm soft low pat
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(150, now);
+    osc.frequency.exponentialRampToValueAtTime(75, now + 0.09);
+    const oGain = ctx.createGain();
+    oGain.gain.setValueAtTime(0.11, now);
+    oGain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+    osc.connect(oGain);
+    oGain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.1);
   }
 
   /** Soft UI tap */

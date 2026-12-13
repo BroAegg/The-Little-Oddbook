@@ -7,6 +7,8 @@ export type SidebarTabId = 'paper' | 'marker' | 'tape' | 'inventory';
 
 export type PaperToolId = 'glue' | 'cut' | 'crop';
 
+export type TapeEndStyle = 'straight' | 'zigzag';
+
 export interface PaperPatternDef {
   id: string;
   name: string;
@@ -73,10 +75,13 @@ export interface MarkerStrokeLayer extends EntityTimestamps {
 export interface TapeLayer extends EntityTimestamps {
   id: string; // UUID
   type: 'tape';
-  tapeId: string;
+  kind: 'tape';
+  patternId: string;
   start: Point;
   end: Point;
-  width: number;
+  thickness: number;
+  endStyle: TapeEndStyle;
+  zIndex: number;
 }
 
 export interface MemorabiliaLayer extends EntityTimestamps {
@@ -167,6 +172,22 @@ export interface PaperEditorSession {
   cutMode: CutInteractionMode;
   /** Undo history scoped to the current editing session */
   history: PaperEditorSnapshot[];
+}
+
+export interface TapeDraft {
+  patternId: string;
+  start: Point;
+  end: Point;
+  thickness: number;
+  endStyle: TapeEndStyle;
+}
+
+export interface TapeEditorSession {
+  active: boolean;
+  patternId: string;
+  endStyle: TapeEndStyle;
+  draft: TapeDraft | null;
+  isPulling: boolean;
 }
 
 export interface NotebookMetrics {

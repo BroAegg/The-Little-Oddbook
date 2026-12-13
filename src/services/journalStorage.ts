@@ -137,21 +137,33 @@ function normalizeLayer(raw: unknown, fallbackTs: string): PageLayer | null {
   }
 
   if (
-    obj.type === 'tape' &&
-    typeof obj.tapeId === 'string' &&
+    (obj.type === 'tape' || obj.kind === 'tape') &&
+    (typeof obj.patternId === 'string' || typeof obj.tapeId === 'string') &&
     obj.start &&
-    obj.end &&
-    typeof obj.width === 'number'
+    obj.end
   ) {
     const start = obj.start as { x?: number; y?: number };
     const end = obj.end as { x?: number; y?: number };
+    const endStyle = obj.endStyle === 'zigzag' ? 'zigzag' : 'straight';
+    const thickness =
+      typeof obj.thickness === 'number'
+        ? obj.thickness
+        : typeof obj.width === 'number'
+        ? obj.width
+        : 46;
     return {
       id,
       type: 'tape',
-      tapeId: obj.tapeId,
+      kind: 'tape',
+      patternId:
+        typeof obj.patternId === 'string'
+          ? obj.patternId
+          : String(obj.tapeId),
       start: { x: Number(start.x ?? 0), y: Number(start.y ?? 0) },
       end: { x: Number(end.x ?? 0), y: Number(end.y ?? 0) },
-      width: obj.width,
+      thickness,
+      endStyle,
+      zIndex: typeof obj.zIndex === 'number' ? obj.zIndex : 10,
       createdAt,
       updatedAt,
     };
