@@ -353,3 +353,78 @@ export const TapeZigzagIcon: React.FC<IconProps> = ({ className, size = 36 }) =>
     />
   </svg>
 );
+
+/** Marker Text Mode icon (overlapping rounded squares with serif T) matching Marker_1..10 */
+export const MarkerTextModeIcon: React.FC<IconProps> = ({ className, size = 38 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 44 44"
+    fill="none"
+    className={className}
+    aria-hidden="true"
+  >
+    {/* Back offset rounded square */}
+    <rect
+      x="15"
+      y="6"
+      width="23"
+      height="23"
+      rx="5.5"
+      fill="#ABA396"
+      fillOpacity="0.6"
+      stroke="#1A1A18"
+      strokeWidth="1.6"
+    />
+    {/* Front rounded square */}
+    <rect
+      x="6"
+      y="15"
+      width="23"
+      height="23"
+      rx="5.5"
+      fill="#EAE0C8"
+      fillOpacity="0.65"
+      stroke="#1A1A18"
+      strokeWidth="1.7"
+    />
+    {/* Crisp serif T */}
+    <path
+      d="M12.5 21.5H22.5M17.5 21.5V32.5M15.2 32.5H19.8M12.5 21.5V23.2M22.5 21.5V23.2"
+      stroke="#1A1A18"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/** Marker Freehand Draw Mode icon (solid black circle with white pen-nib cutout) matching Marker_1..10 */
+export const MarkerDrawModeIcon: React.FC<IconProps> = ({ className, size = 38 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 44 44"
+    fill="none"
+    className={className}
+    aria-hidden="true"
+  >
+    <circle cx="22" cy="22" r="18.5" fill="#0E0E0D" />
+    {/* White pointed pen-nib silhouette rising from bottom */}
+    <path
+      d="M22 10L12.5 28.5V38.8C15.3 40 18.6 40.6 22 40.6C25.4 40.6 28.7 40 31.5 38.8V28.5L22 10Z"
+      fill="#FDF8E7"
+    />
+    {/* Dark nib slit & breather hole */}
+    <line
+      x1="22"
+      y1="10"
+      x2="22"
+      y2="21.5"
+      stroke="#0E0E0D"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+    />
+    <circle cx="22" cy="22.5" r="2.1" fill="#0E0E0D" />
+  </svg>
+);
