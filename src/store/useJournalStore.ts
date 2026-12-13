@@ -1,0 +1,904 @@
+import { create } from 'zustand';
+import {
+  createDefaultBook,
+  journalStorage,
+} from '../services/journalStorage';
+import {
+  CropMarquee,
+  CutLine,
+  GluedPaperLayer,
+  JournalBook,
+  NotebookSpread,
+  PaperEditorSession,
+  PaperPiece,
+  PaperToolId,
+  Point,
+  SidebarTabId,
+} from '../types/journal';
+import { generateId, nowIso } from '../utils/id';
+import {
+  computeGlueCoverage,
+  createRectVertices,
+  cropPieceWithMarquee,
+  getBoundingBox,
+  getWorldPolygon,
+  polygonCentroid,
+  splitPieceByLine,
+} from '../utils/polygonMath';
+import { sfx } from '../utils/soundEffects';
+
+const GLUE_COVERAGE_THRESHOLD = 0.36;
+
+function createEmptyEditor(): PaperEditorSession {
+  return {
+    active: false,
+    tool: 'glue',
+    pieces: [],
+    selectedPieceId: null,
+    isScribblingGlue: false,
+    glueStrokes: [],
+    glueCoverage: 0,
+    settlingPieceId: null,
+    cropMarquee: null,
+    cutLine: null,
+    history: [],
+  };
+}
+
+function makeDefaultMarquee(piece: PaperPiece | undefined): CropMarquee {
+  if (!piece) {
+    return { x: 760, y: 340, width: 260, height: 220, rotation: -18 };
+  }
+  const worldPoly = getWorldPolygon(piece);
+  const center = polygonCentroid(worldPoly);
+  const bbox = getBoundingBox(worldPoly);
+  return {
+    x: center.x - Math.min(40, bbox.width * 0.1),
+    y: center.y - Math.min(45, bbox.height * 0.12),
+    width: Math.max(120, Math.min(280, bbox.width * 0.62)),
+    height: Math.max(110, Math.min(240, bbox.height * 0.44)),
+    rotation: -24,
+  };
+}
+
+function makeDefaultCutLine(piece: PaperPiece | undefined): CutLine {
+  if (!piece) {
+    return { start: { x: 520, y: 400 }, end: { x: 800, y: 110 } };
+  }
+  const worldPoly = getWorldPolygon(piece);
+  const bbox = getBoundingBox(worldPoly);
+  const pad = 34;
+  return {
+    start: {
+      x: bbox.minX - pad,
+      y: bbox.minY + bbox.height * 0.48,
+    },
+    end: {
+      x: bbox.minX + bbox.width * 0.62,
+      y: bbox.minY - pad,
+    },
+  };
+}
+
+/** Serialize async saves sequentially so rapid mutations never overwrite newer state */
+let pendingSaveChain: Promise<void> = Promise.resolve();
+
+function queueBookSave(book: JournalBook) {
+  const snapshot: JournalBook = {
+    ...book,
+    updatedAt: book.updatedAt,
+  };
+  pendingSaveChain = pendingSaveChain
+    .then(() => journalStorage.saveBook(snapshot))
+    .catch(() => {
+      // Storage errors are non-fatal for active play
+    });
+}
+
+function buildBookFromState(
+  state: Pick<
+    JournalStore,
+    'bookId' | 'bookTitle' | 'bookCreatedAt' | 'currentSpreadIndex' | 'spreads'
+  >,
+  updatedAt: string
+): JournalBook {
+  return {
+    id: state.bookId,
+    title: state.bookTitle,
+    currentSpreadIndex: state.currentSpreadIndex,
+    spreads: state.spreads,
+    createdAt: state.bookCreatedAt,
+    updatedAt,
+    schemaVersion: 2,
+  };
+}
+
+interface JournalStore {
+  hydrated: boolean;
+  bookId: string;
+  bookTitle: string;
+  bookCreatedAt: string;
+  bookUpdatedAt: string;
+  spreads: NotebookSpread[];
+  currentSpreadIndex: number;
+  pastSpreads: NotebookSpread[][];
+  futureSpreads: NotebookSpread[][];
+  openTab: SidebarTabId | null;
+  muted: boolean;
+  editor: PaperEditorSession;
+  toastMessage: string | null;
+
+  // Async storage hydration
+  hydrate: () => Promise<void>;
+
+  // Navigation & global controls
+  toggleTab: (tab: SidebarTabId) => void;
+  closeDrawer: () => void;
+  goToSpread: (index: number) => void;
+  nextSpread: () => void;
+  prevSpread: () => void;
+  addSpread: () => void;
+  toggleMute: () => void;
+  undoSpread: () => void;
+  redoSpread: () => void;
+  clearCurrentSpread: () => void;
+  clearToast: () => void;
+
+  // Paper editor lifecycle
+  spawnPaper: (patternId: string) => void;
+  setTool: (tool: PaperToolId) => void;
+  selectPiece: (pieceId: string | null) => void;
+  pushEditorHistory: () => void;
+  movePiece: (pieceId: string, x: number, y: number) => void;
+  rotatePiece: (pieceId: string, rotation: number) => void;
+  bringPieceToFront: (pieceId: string) => void;
+  deletePiece: (pieceId: string) => void;
+
+  // Crop tool
+  setCropMarquee: (marquee: CropMarquee | null) => void;
+  applyCrop: () => void;
+
+  // Cut tool
+  setCutLine: (line: CutLine | null) => void;
+  applyCut: () => void;
+
+  // Glue tool
+  startGlueScribble: () => void;
+  beginGlueStroke: (pt: Point) => void;
+  appendGlueStrokePoint: (pt: Point) => void;
+  finishGlueStroke: () => void;
+  commitSettlingPiece: () => void;
+
+  // Cancel & Back/Undo
+  handleCancel: () => void;
+  handleBackOrUndo: () => void;
+}
+
+const initialBook = createDefaultBook(5);
+
+export const useJournalStore = create<JournalStore>((set, get) => ({
+  hydrated: false,
+  bookId: initialBook.id,
+  bookTitle: initialBook.title,
+  bookCreatedAt: initialBook.createdAt,
+  bookUpdatedAt: initialBook.updatedAt,
+  spreads: initialBook.spreads,
+  currentSpreadIndex: initialBook.currentSpreadIndex,
+  pastSpreads: [],
+  futureSpreads: [],
+  openTab: null,
+  muted: false,
+  editor: createEmptyEditor(),
+  toastMessage: null,
+
+  hydrate: async () => {
+    if (get().hydrated) return;
+    const [savedBook, prefs] = await Promise.all([
+      journalStorage.loadBook(),
+      journalStorage.loadPreferences(),
+    ]);
+
+    sfx.setMuted(prefs.muted);
+
+    if (savedBook) {
+      set({
+        hydrated: true,
+        bookId: savedBook.id,
+        bookTitle: savedBook.title,
+        bookCreatedAt: savedBook.createdAt,
+        bookUpdatedAt: savedBook.updatedAt,
+        spreads: savedBook.spreads,
+        currentSpreadIndex: savedBook.currentSpreadIndex,
+        muted: prefs.muted,
+      });
+    } else {
+      const fresh = buildBookFromState(get(), nowIso());
+      set({ hydrated: true, muted: prefs.muted });
+      queueBookSave(fresh);
+    }
+  },
+
+  toggleTab: (tab) => {
+    sfx.playTap();
+    set((s) => ({ openTab: s.openTab === tab ? null : tab }));
+  },
+
+  closeDrawer: () => {
+    if (get().openTab !== null) {
+      sfx.playTap();
+      set({ openTab: null });
+    }
+  },
+
+  goToSpread: (index) => {
+    const state = get();
+    const clamped = Math.max(0, Math.min(state.spreads.length - 1, index));
+    if (clamped === state.currentSpreadIndex) return;
+    sfx.playPageTurn();
+    const updatedAt = nowIso();
+    set({
+      currentSpreadIndex: clamped,
+      bookUpdatedAt: updatedAt,
+      openTab: null,
+    });
+    queueBookSave(
+      buildBookFromState({ ...state, currentSpreadIndex: clamped }, updatedAt)
+    );
+  },
+
+  nextSpread: () => {
+    const { currentSpreadIndex, spreads } = get();
+    if (currentSpreadIndex < spreads.length - 1) {
+      get().goToSpread(currentSpreadIndex + 1);
+    }
+  },
+
+  prevSpread: () => {
+    const { currentSpreadIndex } = get();
+    if (currentSpreadIndex > 0) {
+      get().goToSpread(currentSpreadIndex - 1);
+    }
+  },
+
+  addSpread: () => {
+    const state = get();
+    const ts = nowIso();
+    const newSpread: NotebookSpread = {
+      id: generateId(),
+      orderIndex: state.spreads.length,
+      layers: [],
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    const nextSpreads = [...state.spreads, newSpread];
+    const nextIndex = nextSpreads.length - 1;
+    sfx.playPageTurn();
+    set({
+      spreads: nextSpreads,
+      currentSpreadIndex: nextIndex,
+      bookUpdatedAt: ts,
+      openTab: null,
+    });
+    queueBookSave(
+      buildBookFromState(
+        { ...state, spreads: nextSpreads, currentSpreadIndex: nextIndex },
+        ts
+      )
+    );
+  },
+
+  toggleMute: () => {
+    const nextMuted = !get().muted;
+    sfx.setMuted(nextMuted);
+    if (!nextMuted) sfx.playTap();
+    set({ muted: nextMuted });
+    journalStorage.savePreferences({ muted: nextMuted }).catch(() => {});
+  },
+
+  undoSpread: () => {
+    const state = get();
+    if (state.pastSpreads.length === 0) return;
+    const previous = state.pastSpreads[state.pastSpreads.length - 1];
+    const nextPast = state.pastSpreads.slice(0, -1);
+    const nextFuture = [state.spreads, ...state.futureSpreads].slice(0, 40);
+    const nextIndex = Math.min(state.currentSpreadIndex, previous.length - 1);
+    const updatedAt = nowIso();
+    sfx.playPaperRustle();
+    set({
+      spreads: previous,
+      pastSpreads: nextPast,
+      futureSpreads: nextFuture,
+      currentSpreadIndex: nextIndex,
+      bookUpdatedAt: updatedAt,
+    });
+    queueBookSave(
+      buildBookFromState(
+        { ...state, spreads: previous, currentSpreadIndex: nextIndex },
+        updatedAt
+      )
+    );
+  },
+
+  redoSpread: () => {
+    const state = get();
+    if (state.futureSpreads.length === 0) return;
+    const next = state.futureSpreads[0];
+    const nextFuture = state.futureSpreads.slice(1);
+    const nextPast = [...state.pastSpreads, state.spreads].slice(-40);
+    const nextIndex = Math.min(state.currentSpreadIndex, next.length - 1);
+    const updatedAt = nowIso();
+    sfx.playPaperRustle();
+    set({
+      spreads: next,
+      pastSpreads: nextPast,
+      futureSpreads: nextFuture,
+      currentSpreadIndex: nextIndex,
+      bookUpdatedAt: updatedAt,
+    });
+    queueBookSave(
+      buildBookFromState(
+        { ...state, spreads: next, currentSpreadIndex: nextIndex },
+        updatedAt
+      )
+    );
+  },
+
+  clearCurrentSpread: () => {
+    const state = get();
+    const activeSpread = state.spreads[state.currentSpreadIndex];
+    if (!activeSpread || activeSpread.layers.length === 0) return;
+    const ts = nowIso();
+    const nextPast = [...state.pastSpreads, state.spreads].slice(-40);
+    const nextSpreads = state.spreads.map((sp, idx) =>
+      idx === state.currentSpreadIndex
+        ? { ...sp, layers: [], updatedAt: ts }
+        : sp
+    );
+    sfx.playTrashCrumple();
+    set({
+      spreads: nextSpreads,
+      pastSpreads: nextPast,
+      futureSpreads: [],
+      bookUpdatedAt: ts,
+    });
+    queueBookSave(
+      buildBookFromState({ ...state, spreads: nextSpreads }, ts)
+    );
+  },
+
+  clearToast: () => set({ toastMessage: null }),
+
+  spawnPaper: (patternId) => {
+    sfx.playPaperRustle();
+    const initialPiece: PaperPiece = {
+      id: generateId(),
+      patternId,
+      vertices: createRectVertices(456, 574),
+      x: 808,
+      y: 380,
+      rotation: 0,
+    };
+    set({
+      openTab: null,
+      editor: {
+        active: true,
+        tool: 'glue',
+        pieces: [initialPiece],
+        selectedPieceId: null,
+        isScribblingGlue: false,
+        glueStrokes: [],
+        glueCoverage: 0,
+        settlingPieceId: null,
+        cropMarquee: null,
+        cutLine: null,
+        history: [],
+      },
+    });
+  },
+
+  setTool: (tool) => {
+    const { editor } = get();
+    if (!editor.active) return;
+    sfx.playTap();
+
+    const targetPiece =
+      editor.pieces.find((p) => p.id === editor.selectedPieceId) ??
+      editor.pieces[editor.pieces.length - 1];
+
+    if (tool === 'crop') {
+      set({
+        editor: {
+          ...editor,
+          tool: 'crop',
+          isScribblingGlue: false,
+          glueStrokes: [],
+          glueCoverage: 0,
+          cutLine: null,
+          cropMarquee: editor.cropMarquee ?? makeDefaultMarquee(targetPiece),
+        },
+      });
+    } else if (tool === 'cut') {
+      set({
+        editor: {
+          ...editor,
+          tool: 'cut',
+          isScribblingGlue: false,
+          glueStrokes: [],
+          glueCoverage: 0,
+          cropMarquee: null,
+          cutLine: editor.cutLine ?? makeDefaultCutLine(targetPiece),
+        },
+      });
+    } else {
+      set({
+        editor: {
+          ...editor,
+          tool: 'glue',
+          selectedPieceId: null,
+          isScribblingGlue: false,
+          glueStrokes: [],
+          glueCoverage: 0,
+          cropMarquee: null,
+          cutLine: null,
+        },
+      });
+    }
+  },
+
+  selectPiece: (pieceId) => {
+    const { editor } = get();
+    if (!editor.active || editor.isScribblingGlue || editor.settlingPieceId) return;
+    if (pieceId && pieceId !== editor.selectedPieceId) {
+      sfx.playPaperRustle();
+    }
+    set({
+      editor: {
+        ...editor,
+        selectedPieceId: pieceId,
+      },
+    });
+  },
+
+  pushEditorHistory: () => {
+    set((s) => ({
+      editor: {
+        ...s.editor,
+        history: [
+          ...s.editor.history.slice(-24),
+          {
+            pieces: s.editor.pieces.map((p) => ({
+              ...p,
+              vertices: p.vertices.map((v) => ({ ...v })),
+            })),
+            selectedPieceId: s.editor.selectedPieceId,
+          },
+        ],
+      },
+    }));
+  },
+
+  movePiece: (pieceId, x, y) => {
+    set((s) => ({
+      editor: {
+        ...s.editor,
+        pieces: s.editor.pieces.map((p) =>
+          p.id === pieceId ? { ...p, x, y } : p
+        ),
+      },
+    }));
+  },
+
+  rotatePiece: (pieceId, rotation) => {
+    set((s) => ({
+      editor: {
+        ...s.editor,
+        pieces: s.editor.pieces.map((p) =>
+          p.id === pieceId ? { ...p, rotation } : p
+        ),
+      },
+    }));
+  },
+
+  bringPieceToFront: (pieceId) => {
+    set((s) => {
+      const idx = s.editor.pieces.findIndex((p) => p.id === pieceId);
+      if (idx === -1 || idx === s.editor.pieces.length - 1) return s;
+      const piece = s.editor.pieces[idx];
+      const rest = s.editor.pieces.filter((p) => p.id !== pieceId);
+      return {
+        editor: {
+          ...s.editor,
+          pieces: [...rest, piece],
+        },
+      };
+    });
+  },
+
+  deletePiece: (pieceId) => {
+    const { editor } = get();
+    const target = editor.pieces.find((p) => p.id === pieceId);
+    if (!target) return;
+    sfx.playTrashCrumple();
+
+    const snapshot = {
+      pieces: editor.pieces.map((p) => ({
+        ...p,
+        vertices: p.vertices.map((v) => ({ ...v })),
+      })),
+      selectedPieceId: editor.selectedPieceId,
+    };
+
+    const remaining = editor.pieces.filter((p) => p.id !== pieceId);
+    if (remaining.length === 0) {
+      set({ editor: createEmptyEditor() });
+      return;
+    }
+
+    set({
+      editor: {
+        ...editor,
+        pieces: remaining,
+        selectedPieceId:
+          editor.selectedPieceId === pieceId ? null : editor.selectedPieceId,
+        history: [...editor.history.slice(-24), snapshot],
+      },
+    });
+  },
+
+  setCropMarquee: (marquee) => {
+    set((s) => ({
+      editor: {
+        ...s.editor,
+        cropMarquee: marquee,
+      },
+    }));
+  },
+
+  applyCrop: () => {
+    const { editor } = get();
+    if (!editor.active) return;
+
+    if (!editor.cropMarquee) {
+      const target =
+        editor.pieces.find((p) => p.id === editor.selectedPieceId) ??
+        editor.pieces[editor.pieces.length - 1];
+      sfx.playTap();
+      set({
+        editor: {
+          ...editor,
+          cropMarquee: makeDefaultMarquee(target),
+        },
+      });
+      return;
+    }
+
+    const marquee = editor.cropMarquee;
+    const selected = editor.pieces.find((p) => p.id === editor.selectedPieceId);
+
+    const nextPieces: PaperPiece[] = [];
+    let didCrop = false;
+
+    if (selected) {
+      const croppedSel = cropPieceWithMarquee(selected, marquee);
+      if (croppedSel) {
+        didCrop = true;
+        for (const p of editor.pieces) {
+          nextPieces.push(p.id === selected.id ? croppedSel : p);
+        }
+      }
+    }
+
+    if (!didCrop) {
+      for (const p of editor.pieces) {
+        const cropped = cropPieceWithMarquee(p, marquee);
+        if (cropped) {
+          didCrop = true;
+          nextPieces.push(cropped);
+        } else {
+          nextPieces.push(p);
+        }
+      }
+    }
+
+    if (!didCrop) {
+      set({ toastMessage: 'Place the dashed box over the paper to crop' });
+      return;
+    }
+
+    sfx.playCrop();
+    const snapshot = {
+      pieces: editor.pieces.map((p) => ({
+        ...p,
+        vertices: p.vertices.map((v) => ({ ...v })),
+      })),
+      selectedPieceId: editor.selectedPieceId,
+    };
+
+    set({
+      toastMessage: null,
+      editor: {
+        ...editor,
+        pieces: nextPieces,
+        cropMarquee: null,
+        history: [...editor.history.slice(-24), snapshot],
+      },
+    });
+  },
+
+  setCutLine: (line) => {
+    set((s) => ({
+      editor: {
+        ...s.editor,
+        cutLine: line,
+      },
+    }));
+  },
+
+  applyCut: () => {
+    const { editor } = get();
+    if (!editor.active) return;
+
+    if (!editor.cutLine) {
+      const target =
+        editor.pieces.find((p) => p.id === editor.selectedPieceId) ??
+        editor.pieces[editor.pieces.length - 1];
+      sfx.playTap();
+      set({
+        editor: {
+          ...editor,
+          cutLine: makeDefaultCutLine(target),
+        },
+      });
+      return;
+    }
+
+    const { start, end } = editor.cutLine;
+    const nextPieces: PaperPiece[] = [];
+    let didSplit = false;
+
+    for (const p of editor.pieces) {
+      const split = splitPieceByLine(p, start, end, 16, generateId);
+      if (split) {
+        didSplit = true;
+        nextPieces.push(split[0], split[1]);
+      } else {
+        nextPieces.push(p);
+      }
+    }
+
+    if (!didSplit) {
+      set({ toastMessage: 'Drag the dashed line across a paper piece to cut' });
+      return;
+    }
+
+    sfx.playSnip();
+    const snapshot = {
+      pieces: editor.pieces.map((p) => ({
+        ...p,
+        vertices: p.vertices.map((v) => ({ ...v })),
+      })),
+      selectedPieceId: editor.selectedPieceId,
+    };
+
+    set({
+      toastMessage: null,
+      editor: {
+        ...editor,
+        pieces: nextPieces,
+        selectedPieceId: null,
+        cutLine: null,
+        history: [...editor.history.slice(-24), snapshot],
+      },
+    });
+  },
+
+  startGlueScribble: () => {
+    const { editor } = get();
+    if (!editor.active || !editor.selectedPieceId) return;
+    sfx.playTap();
+    set({
+      editor: {
+        ...editor,
+        isScribblingGlue: true,
+        glueStrokes: [],
+        glueCoverage: 0,
+      },
+    });
+  },
+
+  beginGlueStroke: (pt) => {
+    const { editor } = get();
+    if (!editor.isScribblingGlue || editor.settlingPieceId) return;
+    sfx.playGlueBrush();
+    const nextStrokes = [...editor.glueStrokes, { points: [pt] }];
+    const piece = editor.pieces.find((p) => p.id === editor.selectedPieceId);
+    const coverage = piece ? computeGlueCoverage(piece, nextStrokes) : 0;
+    set({
+      editor: {
+        ...editor,
+        glueStrokes: nextStrokes,
+        glueCoverage: coverage,
+      },
+    });
+  },
+
+  appendGlueStrokePoint: (pt) => {
+    const { editor } = get();
+    if (!editor.isScribblingGlue || editor.settlingPieceId) return;
+    if (editor.glueStrokes.length === 0) return;
+
+    const lastStroke = editor.glueStrokes[editor.glueStrokes.length - 1];
+    const lastPt = lastStroke.points[lastStroke.points.length - 1];
+    if (lastPt && Math.hypot(pt.x - lastPt.x, pt.y - lastPt.y) < 5) {
+      return;
+    }
+
+    sfx.playGlueBrush();
+    const updatedLast = { points: [...lastStroke.points, pt] };
+    const nextStrokes = [...editor.glueStrokes.slice(0, -1), updatedLast];
+    const piece = editor.pieces.find((p) => p.id === editor.selectedPieceId);
+    const coverage = piece ? computeGlueCoverage(piece, nextStrokes) : 0;
+
+    set({
+      editor: {
+        ...editor,
+        glueStrokes: nextStrokes,
+        glueCoverage: coverage,
+      },
+    });
+  },
+
+  finishGlueStroke: () => {
+    const { editor } = get();
+    if (!editor.isScribblingGlue || editor.settlingPieceId) return;
+    const piece = editor.pieces.find((p) => p.id === editor.selectedPieceId);
+    if (!piece) return;
+
+    const coverage = computeGlueCoverage(piece, editor.glueStrokes);
+    if (coverage >= GLUE_COVERAGE_THRESHOLD) {
+      sfx.playPaperStick();
+      set({
+        editor: {
+          ...editor,
+          glueCoverage: 1,
+          settlingPieceId: piece.id,
+        },
+      });
+    }
+  },
+
+  commitSettlingPiece: () => {
+    const state = get();
+    const { editor, spreads, currentSpreadIndex, pastSpreads } = state;
+    const pieceId = editor.settlingPieceId;
+    if (!pieceId) return;
+
+    const piece = editor.pieces.find((p) => p.id === pieceId);
+    if (!piece) return;
+
+    const ts = nowIso();
+    const newLayer: GluedPaperLayer = {
+      id: generateId(),
+      type: 'paper',
+      patternId: piece.patternId,
+      vertices: piece.vertices.map((v) => ({ x: v.x, y: v.y })),
+      x: piece.x,
+      y: piece.y,
+      rotation: piece.rotation,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+
+    const nextPast = [...pastSpreads, spreads].slice(-40);
+    const nextSpreads = spreads.map((sp, idx) =>
+      idx === currentSpreadIndex
+        ? { ...sp, layers: [...sp.layers, newLayer], updatedAt: ts }
+        : sp
+    );
+
+    const remainingPieces = editor.pieces.filter((p) => p.id !== pieceId);
+
+    set({
+      spreads: nextSpreads,
+      pastSpreads: nextPast,
+      futureSpreads: [],
+      bookUpdatedAt: ts,
+      editor:
+        remainingPieces.length === 0
+          ? createEmptyEditor()
+          : {
+              ...editor,
+              pieces: remainingPieces,
+              selectedPieceId: null,
+              isScribblingGlue: false,
+              glueStrokes: [],
+              glueCoverage: 0,
+              settlingPieceId: null,
+              tool: 'glue',
+            },
+    });
+
+    queueBookSave(
+      buildBookFromState({ ...state, spreads: nextSpreads }, ts)
+    );
+  },
+
+  handleCancel: () => {
+    const { editor } = get();
+    if (!editor.active) return;
+    sfx.playTap();
+
+    if (editor.isScribblingGlue) {
+      set({
+        editor: {
+          ...editor,
+          isScribblingGlue: false,
+          glueStrokes: [],
+          glueCoverage: 0,
+          settlingPieceId: null,
+        },
+      });
+      return;
+    }
+
+    if (editor.tool === 'crop' && editor.cropMarquee) {
+      set({
+        editor: {
+          ...editor,
+          cropMarquee: null,
+        },
+      });
+      return;
+    }
+
+    if (editor.tool === 'cut' && editor.cutLine) {
+      set({
+        editor: {
+          ...editor,
+          cutLine: null,
+        },
+      });
+      return;
+    }
+
+    set({ editor: createEmptyEditor(), toastMessage: null });
+  },
+
+  handleBackOrUndo: () => {
+    const { editor } = get();
+    if (!editor.active) return;
+
+    if (editor.isScribblingGlue) {
+      sfx.playTap();
+      set({
+        editor: {
+          ...editor,
+          isScribblingGlue: false,
+          glueStrokes: [],
+          glueCoverage: 0,
+          settlingPieceId: null,
+        },
+      });
+      return;
+    }
+
+    if (editor.history.length > 0) {
+      sfx.playPaperRustle();
+      const last = editor.history[editor.history.length - 1];
+      set({
+        editor: {
+          ...editor,
+          pieces: last.pieces,
+          selectedPieceId: last.selectedPieceId,
+          cropMarquee: null,
+          cutLine: null,
+          history: editor.history.slice(0, -1),
+        },
+      });
+      return;
+    }
+
+    sfx.playTap();
+    set({ editor: createEmptyEditor(), toastMessage: null });
+  },
+}));
