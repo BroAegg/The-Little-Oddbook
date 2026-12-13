@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #EAE0C8;
+    font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    touch-action: none;
+  }
+}
+
+.font-hand {
+  font-family: 'Patrick Hand', 'DM Sans', cursive, sans-serif;
+}
+
+/* Subtle paper grain overlay on desk */
+.desk-surface {
+  background-color: #EAE0C8;
+  background-image: radial-gradient(rgba(120, 96, 68, 0.04) 1px, transparent 0);
+  background-size: 20px 20px;
+}
+
+.action-btn {
+  transition: transform 120ms ease, filter 120ms ease, background-color 150ms ease;
+}
+
+.action-btn:hover:not(:disabled) {
+  filter: brightness(1.04);
+  transform: translateY(-1px);
+}
+
+.action-btn:active:not(:disabled) {
+  transform: translateY(0px) scale(0.98);
+}
