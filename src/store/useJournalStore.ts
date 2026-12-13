@@ -5,29 +5,45 @@ import {
 } from '../services/journalStorage';
 import {
   CropMarquee,
-  CutLine,
+  CutInteractionMode,
   GluedPaperLayer,
   JournalBook,
   NotebookSpread,
   PaperEditorSession,
   PaperPiece,
   PaperToolId,
+  PenPath,
   Point,
   SidebarTabId,
 } from '../types/journal';
 import { generateId, nowIso } from '../utils/id';
 import {
   computeGlueCoverage,
+  createCirclePenPath,
   createRectVertices,
   cropPieceWithMarquee,
+  cutPieceWithPenPath,
   getBoundingBox,
   getWorldPolygon,
   polygonCentroid,
-  splitPieceByLine,
 } from '../utils/polygonMath';
 import { sfx } from '../utils/soundEffects';
 
 const GLUE_COVERAGE_THRESHOLD = 0.36;
+
+function createEmptyPenPath(): PenPath {
+  return { anchors: [], closed: false };
+}
+
+function clonePiece(p: PaperPiece): PaperPiece {
+  return {
+    ...p,
+    vertices: p.vertices.map((v) => ({ x: v.x, y: v.y })),
+    ...(p.holes
+      ? { holes: p.holes.map((ring) => ring.map((v) => ({ x: v.x, y: v.y }))) }
+      : {}),
+  };
+}
 
 function createEmptyEditor(): PaperEditorSession {
   return {
@@ -40,7 +56,8 @@ function createEmptyEditor(): PaperEditorSession {
     glueCoverage: 0,
     settlingPieceId: null,
     cropMarquee: null,
-    cutLine: null,
+    penPath: createEmptyPenPath(),
+    cutMode: 'pen',
     history: [],
   };
 }
@@ -58,25 +75,6 @@ function makeDefaultMarquee(piece: PaperPiece | undefined): CropMarquee {
     width: Math.max(120, Math.min(280, bbox.width * 0.62)),
     height: Math.max(110, Math.min(240, bbox.height * 0.44)),
     rotation: -24,
-  };
-}
-
-function makeDefaultCutLine(piece: PaperPiece | undefined): CutLine {
-  if (!piece) {
-    return { start: { x: 520, y: 400 }, end: { x: 800, y: 110 } };
-  }
-  const worldPoly = getWorldPolygon(piece);
-  const bbox = getBoundingBox(worldPoly);
-  const pad = 34;
-  return {
-    start: {
-      x: bbox.minX - pad,
-      y: bbox.minY + bbox.height * 0.48,
-    },
-    end: {
-      x: bbox.minX + bbox.width * 0.62,
-      y: bbox.minY - pad,
-    },
   };
 }
 
@@ -158,8 +156,11 @@ interface JournalStore {
   setCropMarquee: (marquee: CropMarquee | null) => void;
   applyCrop: () => void;
 
-  // Cut tool
-  setCutLine: (line: CutLine | null) => void;
+  // Cut tool (Figma Pen Tool)
+  setCutMode: (mode: CutInteractionMode) => void;
+  setPenPath: (path: PenPath) => void;
+  clearPenPath: () => void;
+  stampCirclePenPath: () => void;
   applyCut: () => void;
 
   // Glue tool
@@ -390,7 +391,8 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         glueCoverage: 0,
         settlingPieceId: null,
         cropMarquee: null,
-        cutLine: null,
+        penPath: createEmptyPenPath(),
+        cutMode: 'pen',
         history: [],
       },
     });
@@ -413,7 +415,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
           isScribblingGlue: false,
           glueStrokes: [],
           glueCoverage: 0,
-          cutLine: null,
+          penPath: createEmptyPenPath(),
           cropMarquee: editor.cropMarquee ?? makeDefaultMarquee(targetPiece),
         },
       });
@@ -426,7 +428,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
           glueStrokes: [],
           glueCoverage: 0,
           cropMarquee: null,
-          cutLine: editor.cutLine ?? makeDefaultCutLine(targetPiece),
+          cutMode: 'pen',
         },
       });
     } else {
@@ -439,7 +441,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
           glueStrokes: [],
           glueCoverage: 0,
           cropMarquee: null,
-          cutLine: null,
+          penPath: createEmptyPenPath(),
         },
       });
     }
@@ -466,10 +468,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         history: [
           ...s.editor.history.slice(-24),
           {
-            pieces: s.editor.pieces.map((p) => ({
-              ...p,
-              vertices: p.vertices.map((v) => ({ ...v })),
-            })),
+            pieces: s.editor.pieces.map(clonePiece),
             selectedPieceId: s.editor.selectedPieceId,
           },
         ],
@@ -521,10 +520,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
     sfx.playTrashCrumple();
 
     const snapshot = {
-      pieces: editor.pieces.map((p) => ({
-        ...p,
-        vertices: p.vertices.map((v) => ({ ...v })),
-      })),
+      pieces: editor.pieces.map(clonePiece),
       selectedPieceId: editor.selectedPieceId,
     };
 
@@ -579,21 +575,25 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
     let didCrop = false;
 
     if (selected) {
-      const croppedSel = cropPieceWithMarquee(selected, marquee);
-      if (croppedSel) {
+      const croppedSel = cropPieceWithMarquee(selected, marquee, generateId);
+      if (croppedSel.length > 0) {
         didCrop = true;
         for (const p of editor.pieces) {
-          nextPieces.push(p.id === selected.id ? croppedSel : p);
+          if (p.id === selected.id) {
+            nextPieces.push(...croppedSel);
+          } else {
+            nextPieces.push(p);
+          }
         }
       }
     }
 
     if (!didCrop) {
       for (const p of editor.pieces) {
-        const cropped = cropPieceWithMarquee(p, marquee);
-        if (cropped) {
+        const cropped = cropPieceWithMarquee(p, marquee, generateId);
+        if (cropped.length > 0) {
           didCrop = true;
-          nextPieces.push(cropped);
+          nextPieces.push(...cropped);
         } else {
           nextPieces.push(p);
         }
@@ -607,76 +607,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
 
     sfx.playCrop();
     const snapshot = {
-      pieces: editor.pieces.map((p) => ({
-        ...p,
-        vertices: p.vertices.map((v) => ({ ...v })),
-      })),
-      selectedPieceId: editor.selectedPieceId,
-    };
-
-    set({
-      toastMessage: null,
-      editor: {
-        ...editor,
-        pieces: nextPieces,
-        cropMarquee: null,
-        history: [...editor.history.slice(-24), snapshot],
-      },
-    });
-  },
-
-  setCutLine: (line) => {
-    set((s) => ({
-      editor: {
-        ...s.editor,
-        cutLine: line,
-      },
-    }));
-  },
-
-  applyCut: () => {
-    const { editor } = get();
-    if (!editor.active) return;
-
-    if (!editor.cutLine) {
-      const target =
-        editor.pieces.find((p) => p.id === editor.selectedPieceId) ??
-        editor.pieces[editor.pieces.length - 1];
-      sfx.playTap();
-      set({
-        editor: {
-          ...editor,
-          cutLine: makeDefaultCutLine(target),
-        },
-      });
-      return;
-    }
-
-    const { start, end } = editor.cutLine;
-    const nextPieces: PaperPiece[] = [];
-    let didSplit = false;
-
-    for (const p of editor.pieces) {
-      const split = splitPieceByLine(p, start, end, 16, generateId);
-      if (split) {
-        didSplit = true;
-        nextPieces.push(split[0], split[1]);
-      } else {
-        nextPieces.push(p);
-      }
-    }
-
-    if (!didSplit) {
-      set({ toastMessage: 'Drag the dashed line across a paper piece to cut' });
-      return;
-    }
-
-    sfx.playSnip();
-    const snapshot = {
-      pieces: editor.pieces.map((p) => ({
-        ...p,
-        vertices: p.vertices.map((v) => ({ ...v })),
-      })),
+      pieces: editor.pieces.map(clonePiece),
       selectedPieceId: editor.selectedPieceId,
     };
 
@@ -686,7 +617,125 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         ...editor,
         pieces: nextPieces,
         selectedPieceId: null,
-        cutLine: null,
+        cropMarquee: null,
+        history: [...editor.history.slice(-24), snapshot],
+      },
+    });
+  },
+
+  setCutMode: (mode) => {
+    sfx.playTap();
+    set((s) => ({
+      editor: {
+        ...s.editor,
+        cutMode: mode,
+      },
+    }));
+  },
+
+  setPenPath: (path) => {
+    set((s) => ({
+      editor: {
+        ...s.editor,
+        penPath: path,
+      },
+    }));
+  },
+
+  clearPenPath: () => {
+    sfx.playTap();
+    set((s) => ({
+      editor: {
+        ...s.editor,
+        penPath: createEmptyPenPath(),
+        cutMode: 'pen',
+      },
+    }));
+  },
+
+  stampCirclePenPath: () => {
+    const { editor } = get();
+    if (!editor.active) return;
+    sfx.playTap();
+
+    const target =
+      editor.pieces.find((p) => p.id === editor.selectedPieceId) ??
+      editor.pieces[editor.pieces.length - 1];
+
+    let cx = 800;
+    let cy = 380;
+    let radius = 115;
+
+    if (target) {
+      const worldPoly = getWorldPolygon(target);
+      const center = polygonCentroid(worldPoly);
+      const bbox = getBoundingBox(worldPoly);
+      cx = center.x;
+      cy = center.y;
+      radius = Math.max(54, Math.min(130, Math.min(bbox.width, bbox.height) * 0.3));
+    }
+
+    set({
+      toastMessage: null,
+      editor: {
+        ...editor,
+        tool: 'cut',
+        cutMode: 'pen',
+        penPath: createCirclePenPath(cx, cy, radius, generateId),
+      },
+    });
+  },
+
+  applyCut: () => {
+    const { editor } = get();
+    if (!editor.active) return;
+
+    const { penPath } = editor;
+    if (penPath.anchors.length < 2) {
+      set({
+        editor: { ...editor, cutMode: 'pen' },
+        toastMessage: 'Click to place Pen points (drag for curves) or tap Circle',
+      });
+      return;
+    }
+
+    const nextPieces: PaperPiece[] = [];
+    let didCut = false;
+    let focusCutoutId: string | null = null;
+
+    for (const p of editor.pieces) {
+      const res = cutPieceWithPenPath(p, penPath, generateId, 16);
+      if (res.didCut) {
+        didCut = true;
+        if (res.cutoutPieceId) focusCutoutId = res.cutoutPieceId;
+      }
+      nextPieces.push(...res.pieces);
+    }
+
+    if (!didCut) {
+      set({
+        toastMessage: penPath.closed
+          ? 'Place the closed Pen shape over the paper to cut it out'
+          : 'Draw the Pen path across a paper piece to slice it',
+      });
+      return;
+    }
+
+    sfx.playSnip();
+    const snapshot = {
+      pieces: editor.pieces.map(clonePiece),
+      selectedPieceId: editor.selectedPieceId,
+    };
+
+    set({
+      toastMessage: null,
+      editor: {
+        ...editor,
+        pieces: nextPieces,
+        selectedPieceId: focusCutoutId,
+        penPath: createEmptyPenPath(),
+        // Automatically switch to Move right after cutting so pieces can be dragged/trashed immediately
+        cutMode: 'move',
         history: [...editor.history.slice(-24), snapshot],
       },
     });
@@ -782,6 +831,9 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
       type: 'paper',
       patternId: piece.patternId,
       vertices: piece.vertices.map((v) => ({ x: v.x, y: v.y })),
+      ...(piece.holes && piece.holes.length > 0
+        ? { holes: piece.holes.map((r) => r.map((v) => ({ x: v.x, y: v.y }))) }
+        : {}),
       x: piece.x,
       y: piece.y,
       rotation: piece.rotation,
@@ -851,11 +903,12 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
       return;
     }
 
-    if (editor.tool === 'cut' && editor.cutLine) {
+    if (editor.tool === 'cut' && editor.penPath.anchors.length > 0) {
       set({
         editor: {
           ...editor,
-          cutLine: null,
+          penPath: createEmptyPenPath(),
+          cutMode: 'pen',
         },
       });
       return;
@@ -882,6 +935,32 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
       return;
     }
 
+    // While drawing a Pen path, Undo removes the last placed anchor (or re-opens closed loop)
+    if (editor.tool === 'cut' && editor.penPath.anchors.length > 0) {
+      sfx.playTap();
+      if (editor.penPath.closed) {
+        set({
+          editor: {
+            ...editor,
+            penPath: { ...editor.penPath, closed: false },
+            cutMode: 'pen',
+          },
+        });
+      } else {
+        set({
+          editor: {
+            ...editor,
+            penPath: {
+              anchors: editor.penPath.anchors.slice(0, -1),
+              closed: false,
+            },
+            cutMode: 'pen',
+          },
+        });
+      }
+      return;
+    }
+
     if (editor.history.length > 0) {
       sfx.playPaperRustle();
       const last = editor.history[editor.history.length - 1];
@@ -891,7 +970,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
           pieces: last.pieces,
           selectedPieceId: last.selectedPieceId,
           cropMarquee: null,
-          cutLine: null,
+          penPath: createEmptyPenPath(),
           history: editor.history.slice(0, -1),
         },
       });

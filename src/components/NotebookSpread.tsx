@@ -1,6 +1,6 @@
 import React from 'react';
 import { NOTEBOOK_METRICS, PageLayer } from '../types/journal';
-import { polygonToSvgPoints } from '../utils/polygonMath';
+import { pieceToSvgPath } from '../utils/polygonMath';
 import { getPatternFillUrl, PaperPatternsDefs } from './PaperPatternsDefs';
 
 interface NotebookSpreadProps {
@@ -157,8 +157,9 @@ export const NotebookSpread: React.FC<NotebookSpreadProps> = ({
                 key={layer.id}
                 transform={`translate(${layer.x}, ${layer.y}) rotate(${layer.rotation})`}
               >
-                <polygon
-                  points={polygonToSvgPoints(layer.vertices)}
+                <path
+                  d={pieceToSvgPath(layer.vertices, layer.holes)}
+                  fillRule="evenodd"
                   fill={getPatternFillUrl(layer.patternId, 'nb')}
                 />
               </g>

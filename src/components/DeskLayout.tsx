@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useJournalStore } from '../store/useJournalStore';
-import { CropMarquee, PaperPiece, Point } from '../types/journal';
+import { CropMarquee, PaperPiece, PenAnchor, Point } from '../types/journal';
+import { generateId } from '../utils/id';
 import {
   degToRad,
   getMarqueeWorldCorners,
   getWorldPolygon,
   polygonCentroid,
 } from '../utils/polygonMath';
+import { sfx } from '../utils/soundEffects';
 import { DrawerPanel } from './DrawerPanel';
 import { EditorChrome } from './EditorChrome';
 import {
@@ -19,7 +21,11 @@ import {
   UndoSmallIcon,
 } from './Icons';
 import { NotebookSpread } from './NotebookSpread';
-import { computeAngleDeg, PaperEditorOverlay } from './PaperEditorOverlay';
+import {
+  computeAngleDeg,
+  PaperEditorOverlay,
+  PEN_CLOSE_SNAP_RADIUS,
+} from './PaperEditorOverlay';
 import { SidebarTabs } from './SidebarTabs';
 
 type ActiveInteraction =
@@ -62,18 +68,26 @@ type ActiveInteraction =
       origin: Point;
     }
   | {
-      kind: 'cut-endpoint';
-      which: 'start' | 'end';
+      kind: 'pen-place-anchor';
+      anchorIndex: number;
+      anchorOrigin: Point;
+      dragged: boolean;
     }
   | {
-      kind: 'cut-move';
+      kind: 'pen-drag-anchor';
+      anchorIndex: number;
       startSvg: Point;
-      origStart: Point;
-      origEnd: Point;
+      origPos: Point;
     }
   | {
-      kind: 'cut-draw';
-      origin: Point;
+      kind: 'pen-drag-handle';
+      anchorIndex: number;
+      which: 'in' | 'out';
+    }
+  | {
+      kind: 'pen-move-path';
+      startSvg: Point;
+      origAnchors: PenAnchor[];
     }
   | {
       kind: 'glue-scribble';
@@ -91,6 +105,7 @@ export const DeskLayout: React.FC = () => {
   const [pointerSvgPos, setPointerSvgPos] = useState<Point | null>(null);
   const [draggingPieceId, setDraggingPieceId] = useState<string | null>(null);
   const [isOverTrash, setIsOverTrash] = useState(false);
+  const [isDrawingPenHandle, setIsDrawingPenHandle] = useState(false);
 
   const {
     spreads,
@@ -121,7 +136,10 @@ export const DeskLayout: React.FC = () => {
     deletePiece,
     setCropMarquee,
     applyCrop,
-    setCutLine,
+    setCutMode,
+    setPenPath,
+    clearPenPath,
+    stampCirclePenPath,
     applyCut,
     startGlueScribble,
     beginGlueStroke,
@@ -137,11 +155,11 @@ export const DeskLayout: React.FC = () => {
   // Auto-dismiss transient toast feedback
   useEffect(() => {
     if (!toastMessage) return;
-    const timer = window.setTimeout(() => clearToast(), 2400);
+    const timer = window.setTimeout(() => clearToast(), 2600);
     return () => window.clearTimeout(timer);
   }, [toastMessage, clearToast]);
 
-  // Global keyboard shortcuts (Undo / Redo / Escape)
+  // Global keyboard shortcuts (Undo / Redo / Escape / Enter to Cut)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
@@ -164,11 +182,30 @@ export const DeskLayout: React.FC = () => {
         } else if (editor.active) {
           handleCancel();
         }
+      } else if (
+        e.key === 'Enter' &&
+        editor.active &&
+        editor.tool === 'cut' &&
+        editor.penPath.anchors.length >= 2
+      ) {
+        e.preventDefault();
+        applyCut();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [editor.active, openTab, handleBackOrUndo, handleCancel, undoSpread, redoSpread, closeDrawer]);
+  }, [
+    editor.active,
+    editor.tool,
+    editor.penPath.anchors.length,
+    openTab,
+    handleBackOrUndo,
+    handleCancel,
+    applyCut,
+    undoSpread,
+    redoSpread,
+    closeDrawer,
+  ]);
 
   const clientToSvg = useCallback((clientX: number, clientY: number): Point => {
     const svg = svgRef.current;
@@ -254,7 +291,6 @@ export const DeskLayout: React.FC = () => {
         };
       } else {
         const corners = getMarqueeWorldCorners(marquee);
-        // [tl=0, tr=1, br=2, bl=3] -> opposite corner stays anchored while resizing
         const map = {
           'resize-tl': { corner: 'tl' as const, oppIdx: 2 },
           'resize-tr': { corner: 'tr' as const, oppIdx: 3 },
@@ -273,28 +309,111 @@ export const DeskLayout: React.FC = () => {
     [clientToSvg]
   );
 
-  const handleStartCutLineAction = useCallback(
-    (action: 'start' | 'end' | 'move', e: React.PointerEvent) => {
-      const cutLine = useJournalStore.getState().editor.cutLine;
-      if (!cutLine) return;
+  // Figma Pen Tool: click/drag an existing anchor (or close loop when clicking anchor 0)
+  const handleStartPenAnchorAction = useCallback(
+    (anchorIndex: number, e: React.PointerEvent) => {
+      const { penPath } = useJournalStore.getState().editor;
+      const anchor = penPath.anchors[anchorIndex];
+      if (!anchor) return;
       const svgPt = clientToSvg(e.clientX, e.clientY);
       captureSvgPointer(e);
 
-      if (action === 'move') {
+      // Clicking anchor 0 while open with >= 3 points closes the loop (and dragging pulls handles just like Figma!)
+      if (anchorIndex === 0 && !penPath.closed && penPath.anchors.length >= 3) {
+        sfx.playTap();
+        setPenPath({
+          anchors: penPath.anchors,
+          closed: true,
+        });
+        setIsDrawingPenHandle(true);
         interactionRef.current = {
-          kind: 'cut-move',
-          startSvg: svgPt,
-          origStart: { ...cutLine.start },
-          origEnd: { ...cutLine.end },
+          kind: 'pen-place-anchor',
+          anchorIndex: 0,
+          anchorOrigin: { x: anchor.x, y: anchor.y },
+          dragged: false,
         };
-      } else {
-        interactionRef.current = {
-          kind: 'cut-endpoint',
-          which: action,
-        };
+        return;
       }
+
+      interactionRef.current = {
+        kind: 'pen-drag-anchor',
+        anchorIndex,
+        startSvg: svgPt,
+        origPos: { x: anchor.x, y: anchor.y },
+      };
+    },
+    [clientToSvg, setPenPath]
+  );
+
+  const handleStartPenHandleAction = useCallback(
+    (anchorIndex: number, which: 'in' | 'out', e: React.PointerEvent) => {
+      captureSvgPointer(e);
+      setIsDrawingPenHandle(true);
+      interactionRef.current = {
+        kind: 'pen-drag-handle',
+        anchorIndex,
+        which,
+      };
+    },
+    []
+  );
+
+  const handleStartPenMovePath = useCallback(
+    (e: React.PointerEvent) => {
+      const { penPath } = useJournalStore.getState().editor;
+      const svgPt = clientToSvg(e.clientX, e.clientY);
+      captureSvgPointer(e);
+      interactionRef.current = {
+        kind: 'pen-move-path',
+        startSvg: svgPt,
+        origAnchors: penPath.anchors.map((a) => ({
+          ...a,
+          handleIn: a.handleIn ? { ...a.handleIn } : null,
+          handleOut: a.handleOut ? { ...a.handleOut } : null,
+        })),
+      };
     },
     [clientToSvg]
+  );
+
+  /** Double-click an anchor point to toggle between smooth curve handles and sharp corner */
+  const handleTogglePenAnchorSmooth = useCallback(
+    (anchorIndex: number) => {
+      const { penPath } = useJournalStore.getState().editor;
+      const anchor = penPath.anchors[anchorIndex];
+      if (!anchor) return;
+      sfx.playTap();
+
+      const hasHandles = Boolean(anchor.handleIn || anchor.handleOut);
+      let nextAnchor: PenAnchor;
+
+      if (hasHandles) {
+        nextAnchor = { ...anchor, handleIn: null, handleOut: null };
+      } else {
+        const len = penPath.anchors.length;
+        const prev = penPath.anchors[(anchorIndex - 1 + len) % len];
+        const next = penPath.anchors[(anchorIndex + 1) % len];
+        const dx = next.x - prev.x;
+        const dy = next.y - prev.y;
+        const d = Math.hypot(dx, dy) || 1;
+        const handleLen = Math.min(60, Math.max(24, d * 0.22));
+        const ux = (dx / d) * handleLen;
+        const uy = (dy / d) * handleLen;
+        nextAnchor = {
+          ...anchor,
+          handleIn: { x: -ux, y: -uy },
+          handleOut: { x: ux, y: uy },
+        };
+      }
+
+      setPenPath({
+        ...penPath,
+        anchors: penPath.anchors.map((a, i) =>
+          i === anchorIndex ? nextAnchor : a
+        ),
+      });
+    },
+    [setPenPath]
   );
 
   const handleSvgPointerDown: React.PointerEventHandler<SVGSVGElement> = (e) => {
@@ -310,16 +429,78 @@ export const DeskLayout: React.FC = () => {
     }
 
     if (editor.tool === 'glue') {
-      // Clicking empty desk/notebook deselects active paper (returning to "Click paper" state)
       selectPiece(null);
       return;
     }
 
-    if (editor.tool === 'cut') {
-      // Dragging starting outside a paper piece draws a fresh cut line
+    if (editor.tool === 'cut' && editor.cutMode === 'pen') {
+      const { penPath } = useJournalStore.getState().editor;
+
+      // If path is already closed and user clicks outside it, start a fresh Pen path right here!
+      if (penPath.closed) {
+        sfx.playTap();
+        const freshAnchor: PenAnchor = {
+          id: generateId(),
+          x: svgPt.x,
+          y: svgPt.y,
+          handleIn: null,
+          handleOut: null,
+        };
+        setPenPath({ anchors: [freshAnchor], closed: false });
+        captureSvgPointer(e);
+        setIsDrawingPenHandle(true);
+        interactionRef.current = {
+          kind: 'pen-place-anchor',
+          anchorIndex: 0,
+          anchorOrigin: svgPt,
+          dragged: false,
+        };
+        return;
+      }
+
+      // Snap-close if clicking near the first anchor with >= 3 points
+      if (
+        penPath.anchors.length >= 3 &&
+        Math.hypot(
+          svgPt.x - penPath.anchors[0].x,
+          svgPt.y - penPath.anchors[0].y
+        ) <= PEN_CLOSE_SNAP_RADIUS
+      ) {
+        sfx.playTap();
+        setPenPath({ anchors: penPath.anchors, closed: true });
+        captureSvgPointer(e);
+        setIsDrawingPenHandle(true);
+        interactionRef.current = {
+          kind: 'pen-place-anchor',
+          anchorIndex: 0,
+          anchorOrigin: { x: penPath.anchors[0].x, y: penPath.anchors[0].y },
+          dragged: false,
+        };
+        return;
+      }
+
+      // Place a new Pen anchor (click = sharp corner, click+drag = smooth Figma Bézier handles!)
+      sfx.playTap();
+      const newAnchor: PenAnchor = {
+        id: generateId(),
+        x: svgPt.x,
+        y: svgPt.y,
+        handleIn: null,
+        handleOut: null,
+      };
+      const nextIndex = penPath.anchors.length;
+      setPenPath({
+        anchors: [...penPath.anchors, newAnchor],
+        closed: false,
+      });
       captureSvgPointer(e);
-      interactionRef.current = { kind: 'cut-draw', origin: svgPt };
-      setCutLine({ start: svgPt, end: svgPt });
+      setIsDrawingPenHandle(true);
+      interactionRef.current = {
+        kind: 'pen-place-anchor',
+        anchorIndex: nextIndex,
+        anchorOrigin: svgPt,
+        dragged: false,
+      };
       return;
     }
 
@@ -339,7 +520,11 @@ export const DeskLayout: React.FC = () => {
   const handleSvgPointerMove: React.PointerEventHandler<SVGSVGElement> = (e) => {
     if (!editor.active) return;
     const svgPt = clientToSvg(e.clientX, e.clientY);
-    if (editor.isScribblingGlue) {
+
+    if (
+      editor.isScribblingGlue ||
+      (editor.tool === 'cut' && editor.cutMode === 'pen')
+    ) {
       setPointerSvgPos(svgPt);
     }
 
@@ -405,7 +590,6 @@ export const DeskLayout: React.FC = () => {
         const relX = svgPt.x - act.fixedCorner.x;
         const relY = svgPt.y - act.fixedCorner.y;
 
-        // Project onto local rotated axes
         const projU = relX * ux + relY * uy;
         const projV = relX * vx + relY * vy;
 
@@ -445,29 +629,80 @@ export const DeskLayout: React.FC = () => {
         break;
       }
 
-      case 'cut-endpoint': {
-        const current = useJournalStore.getState().editor.cutLine;
-        if (!current) return;
-        setCutLine(
-          act.which === 'start'
-            ? { start: svgPt, end: current.end }
-            : { start: current.start, end: svgPt }
-        );
+      case 'pen-place-anchor': {
+        const dx = svgPt.x - act.anchorOrigin.x;
+        const dy = svgPt.y - act.anchorOrigin.y;
+        if (!act.dragged && Math.hypot(dx, dy) > 4) {
+          act.dragged = true;
+        }
+        if (act.dragged) {
+          const { penPath } = useJournalStore.getState().editor;
+          const updated = penPath.anchors.map((a, idx) =>
+            idx === act.anchorIndex
+              ? {
+                  ...a,
+                  handleOut: { x: dx, y: dy },
+                  handleIn: { x: -dx, y: -dy },
+                }
+              : a
+          );
+          setPenPath({ ...penPath, anchors: updated });
+        }
         break;
       }
 
-      case 'cut-move': {
+      case 'pen-drag-anchor': {
         const dx = svgPt.x - act.startSvg.x;
         const dy = svgPt.y - act.startSvg.y;
-        setCutLine({
-          start: { x: act.origStart.x + dx, y: act.origStart.y + dy },
-          end: { x: act.origEnd.x + dx, y: act.origEnd.y + dy },
-        });
+        const { penPath } = useJournalStore.getState().editor;
+        const updated = penPath.anchors.map((a, idx) =>
+          idx === act.anchorIndex
+            ? { ...a, x: act.origPos.x + dx, y: act.origPos.y + dy }
+            : a
+        );
+        setPenPath({ ...penPath, anchors: updated });
         break;
       }
 
-      case 'cut-draw': {
-        setCutLine({ start: act.origin, end: svgPt });
+      case 'pen-drag-handle': {
+        const { penPath } = useJournalStore.getState().editor;
+        const target = penPath.anchors[act.anchorIndex];
+        if (!target) break;
+        const hx = svgPt.x - target.x;
+        const hy = svgPt.y - target.y;
+        const breakSymmetry = e.altKey;
+
+        const updated = penPath.anchors.map((a, idx) => {
+          if (idx !== act.anchorIndex) return a;
+          if (act.which === 'out') {
+            return {
+              ...a,
+              handleOut: { x: hx, y: hy },
+              handleIn: breakSymmetry ? a.handleIn : { x: -hx, y: -hy },
+            };
+          }
+          return {
+            ...a,
+            handleIn: { x: hx, y: hy },
+            handleOut: breakSymmetry ? a.handleOut : { x: -hx, y: -hy },
+          };
+        });
+        setPenPath({ ...penPath, anchors: updated });
+        break;
+      }
+
+      case 'pen-move-path': {
+        const dx = svgPt.x - act.startSvg.x;
+        const dy = svgPt.y - act.startSvg.y;
+        const { penPath } = useJournalStore.getState().editor;
+        setPenPath({
+          ...penPath,
+          anchors: act.origAnchors.map((a) => ({
+            ...a,
+            x: a.x + dx,
+            y: a.y + dy,
+          })),
+        });
         break;
       }
 
@@ -483,6 +718,10 @@ export const DeskLayout: React.FC = () => {
     if (!act) return;
     interactionRef.current = null;
 
+    if (act.kind === 'pen-place-anchor' || act.kind === 'pen-drag-handle') {
+      setIsDrawingPenHandle(false);
+    }
+
     if (act.kind === 'drag-piece') {
       const droppedInTrash =
         act.moved &&
@@ -495,11 +734,6 @@ export const DeskLayout: React.FC = () => {
 
       if (droppedInTrash) {
         deletePiece(act.pieceId);
-      }
-    } else if (act.kind === 'cut-draw') {
-      const line = useJournalStore.getState().editor.cutLine;
-      if (line && Math.hypot(line.end.x - line.start.x, line.end.y - line.start.y) < 18) {
-        setCutLine(null);
       }
     } else if (act.kind === 'glue-scribble') {
       finishGlueStroke();
@@ -542,16 +776,22 @@ export const DeskLayout: React.FC = () => {
         onPointerMove={handleSvgPointerMove}
         onPointerUp={handleSvgPointerUp}
         onPointerCancel={handleSvgPointerCancel}
-        hideCursor={editor.active && editor.isScribblingGlue && !editor.settlingPieceId}
+        hideCursor={
+          editor.active && editor.isScribblingGlue && !editor.settlingPieceId
+        }
       >
         <PaperEditorOverlay
           editor={editor}
           pointerSvgPos={pointerSvgPos}
           draggingPieceId={draggingPieceId}
+          isDrawingPenHandle={isDrawingPenHandle}
           onStartDragPiece={handleStartDragPiece}
           onStartRotatePiece={handleStartRotatePiece}
           onStartMarqueeAction={handleStartMarqueeAction}
-          onStartCutLineAction={handleStartCutLineAction}
+          onStartPenAnchorAction={handleStartPenAnchorAction}
+          onStartPenHandleAction={handleStartPenHandleAction}
+          onStartPenMovePath={handleStartPenMovePath}
+          onTogglePenAnchorSmooth={handleTogglePenAnchorSmooth}
           onCommitSettling={commitSettlingPiece}
         />
       </NotebookSpread>
@@ -617,6 +857,9 @@ export const DeskLayout: React.FC = () => {
         onCancel={handleCancel}
         onPrimaryAction={handlePrimaryAction}
         onSelectTool={setTool}
+        onSetCutMode={setCutMode}
+        onStampCircle={stampCirclePenPath}
+        onClearPenPath={clearPenPath}
       />
 
       {/* Top-Right Subtle Utility Cluster (Clear Page + Undo/Redo on desk + Sound Mute toggle) */}
@@ -669,14 +912,14 @@ export const DeskLayout: React.FC = () => {
         </button>
       </div>
 
-      {/* Gentle Toast Hint (e.g. if Cut or Crop doesn't intersect any paper) */}
+      {/* Gentle Toast Hint */}
       <AnimatePresence>
         {toastMessage && (
           <motion.div
             initial={{ opacity: 0, y: -12 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -12 }}
-            className="fixed top-5 left-1/2 -translate-x-1/2 z-50 bg-[#333330] text-[#FDF8E7] text-sm font-medium px-4 py-2 rounded-full shadow-md pointer-events-none"
+            className="fixed top-20 left-1/2 -translate-x-1/2 z-50 bg-[#333330] text-[#FDF8E7] text-sm font-medium px-4 py-2 rounded-full shadow-md pointer-events-none"
           >
             {toastMessage}
           </motion.div>

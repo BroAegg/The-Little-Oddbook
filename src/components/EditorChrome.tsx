@@ -1,6 +1,10 @@
 import React from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { PaperEditorSession, PaperToolId } from '../types/journal';
+import {
+  CutInteractionMode,
+  PaperEditorSession,
+  PaperToolId,
+} from '../types/journal';
 import {
   CropDashedBoxIcon,
   GlueBottleIcon,
@@ -17,6 +21,9 @@ interface EditorChromeProps {
   onCancel: () => void;
   onPrimaryAction: () => void;
   onSelectTool: (tool: PaperToolId) => void;
+  onSetCutMode: (mode: CutInteractionMode) => void;
+  onStampCircle: () => void;
+  onClearPenPath: () => void;
 }
 
 export const EditorChrome: React.FC<EditorChromeProps> = ({
@@ -27,6 +34,9 @@ export const EditorChrome: React.FC<EditorChromeProps> = ({
   onCancel,
   onPrimaryAction,
   onSelectTool,
+  onSetCutMode,
+  onStampCircle,
+  onClearPenPath,
 }) => {
   if (!editor.active) return null;
 
@@ -47,6 +57,7 @@ export const EditorChrome: React.FC<EditorChromeProps> = ({
       : 'Glue';
 
   const gluePercent = Math.min(100, Math.round((editor.glueCoverage / 0.36) * 100));
+  const hasPenPoints = editor.penPath.anchors.length > 0;
 
   return (
     <div className="fixed inset-0 z-30 pointer-events-none">
@@ -54,12 +65,92 @@ export const EditorChrome: React.FC<EditorChromeProps> = ({
       <button
         type="button"
         onClick={onBackOrUndo}
-        title={editor.history.length > 0 ? 'Undo last paper edit' : 'Back to desk'}
-        aria-label={editor.history.length > 0 ? 'Undo last edit' : 'Back to desk'}
+        title={
+          editor.tool === 'cut' && hasPenPoints
+            ? 'Undo last Pen point'
+            : editor.history.length > 0
+            ? 'Undo last paper edit'
+            : 'Back to desk'
+        }
+        aria-label={
+          editor.tool === 'cut' && hasPenPoints
+            ? 'Undo last pen point'
+            : editor.history.length > 0
+            ? 'Undo last edit'
+            : 'Back to desk'
+        }
         className="pointer-events-auto fixed top-4 left-4 sm:top-6 sm:left-6 p-1.5 rounded-xl hover:bg-black/5 active:scale-95 transition cursor-pointer focus:outline-none"
       >
         <UTurnBackIcon size={46} />
       </button>
+
+      {/* TOP-CENTER: Figma Pen Tool controls when Scissors/Cut mode is active */}
+      <AnimatePresence>
+        {editor.tool === 'cut' && (
+          <motion.div
+            key="pen-toolbar"
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            className="fixed top-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5 pointer-events-none"
+          >
+            <div className="pointer-events-auto flex items-center gap-1 bg-[#FDF8E7]/95 border border-[#333330]/15 rounded-full p-1 shadow-[0_3px_10px_rgba(70,55,35,0.12)]">
+              <button
+                type="button"
+                onClick={() => onSetCutMode('pen')}
+                className={`px-3.5 py-1 rounded-full text-[13px] font-medium cursor-pointer transition-colors ${
+                  editor.cutMode === 'pen'
+                    ? 'bg-[#B5B2EA] text-[#141412]'
+                    : 'text-[#4A453D] hover:bg-black/5'
+                }`}
+              >
+                Pen
+              </button>
+              <button
+                type="button"
+                onClick={() => onSetCutMode('move')}
+                className={`px-3.5 py-1 rounded-full text-[13px] font-medium cursor-pointer transition-colors ${
+                  editor.cutMode === 'move'
+                    ? 'bg-[#B5B2EA] text-[#141412]'
+                    : 'text-[#4A453D] hover:bg-black/5'
+                }`}
+              >
+                Move
+              </button>
+
+              <span className="w-[1px] h-4 bg-[#333330]/15 mx-0.5" />
+
+              <button
+                type="button"
+                onClick={onStampCircle}
+                title="Drop an editable 4-point Bézier circle"
+                className="px-3 py-1 rounded-full text-[13px] font-medium text-[#2A2825] hover:bg-[#60BD56]/25 cursor-pointer transition-colors"
+              >
+                + Circle
+              </button>
+
+              {hasPenPoints && (
+                <button
+                  type="button"
+                  onClick={onClearPenPath}
+                  title="Clear Pen path"
+                  className="px-2.5 py-1 rounded-full text-[12px] font-medium text-[#D13B3B] hover:bg-[#FF4D4D]/15 cursor-pointer transition-colors"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            <span className="text-[12px] text-[#5B5449] bg-[#EAE0C8]/85 px-2.5 py-0.5 rounded-full">
+              {editor.cutMode === 'pen'
+                ? editor.penPath.closed
+                  ? 'Drag dots/handles to reshape · Drag inside to move · Click Cut'
+                  : 'Click: corner · Drag: curve · Click 1st dot: close shape'
+                : 'Drag cut pieces to move or drop in Trash · Switch to Pen to cut again'}
+            </span>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Subtle cozy hint pill during interactive glue scribble */}
       <AnimatePresence>
@@ -138,7 +229,7 @@ export const EditorChrome: React.FC<EditorChromeProps> = ({
 
         {!editor.isScribblingGlue && (
           <div className="relative flex flex-col items-center">
-            {/* "Click paper" hint directly above disabled dark-gray Glue button (Mockups 5 & 8) */}
+            {/* "Click paper" hint directly above disabled dark-gray Glue button */}
             <AnimatePresence>
               {isGlueUnselected && (
                 <motion.span
@@ -169,7 +260,7 @@ export const EditorChrome: React.FC<EditorChromeProps> = ({
         )}
       </div>
 
-      {/* BOTTOM-RIGHT: 3-Tool Dock with lavender square (#B5B2EA) active highlight (Mockups 3-10) */}
+      {/* BOTTOM-RIGHT: 3-Tool Dock with lavender square (#B5B2EA) active highlight */}
       <div className="fixed bottom-0 right-2 sm:right-4 flex items-end gap-0.5 pointer-events-auto">
         {(
           [
@@ -180,7 +271,7 @@ export const EditorChrome: React.FC<EditorChromeProps> = ({
             },
             {
               id: 'cut' as PaperToolId,
-              label: 'Scissors cut tool',
+              label: 'Scissors pen cut tool',
               icon: <ScissorsIcon size={32} />,
             },
             {
