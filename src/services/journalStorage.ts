@@ -87,6 +87,18 @@ function normalizeLayer(raw: unknown, fallbackTs: string): PageLayer | null {
     typeof obj.y === 'number' &&
     typeof obj.rotation === 'number'
   ) {
+    const rawHoles = Array.isArray(obj.holes) ? obj.holes : undefined;
+    const holes = rawHoles
+      ? rawHoles
+          .filter((ring): ring is unknown[] => Array.isArray(ring) && ring.length >= 3)
+          .map((ring) =>
+            ring.map((v) => ({
+              x: Number((v as { x?: number }).x ?? 0),
+              y: Number((v as { y?: number }).y ?? 0),
+            }))
+          )
+      : undefined;
+
     return {
       id,
       type: 'paper',
@@ -95,6 +107,7 @@ function normalizeLayer(raw: unknown, fallbackTs: string): PageLayer | null {
         x: Number((v as { x?: number }).x ?? 0),
         y: Number((v as { y?: number }).y ?? 0),
       })),
+      ...(holes && holes.length > 0 ? { holes } : {}),
       x: obj.x,
       y: obj.y,
       rotation: obj.rotation,

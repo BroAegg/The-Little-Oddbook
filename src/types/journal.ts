@@ -23,13 +23,16 @@ export interface PaperPatternDef {
 /**
  * A 2D polygon paper piece in local coordinates (origin at piece center)
  * paired with its world-space transform in notebook SVG coordinates.
+ * Supports curved shapes (high-res sampled polygons) and optional cutout holes.
  * Strictly plain JSON-serializable (ready for Postgres jsonb).
  */
 export interface PaperPiece {
   id: string;
   patternId: string;
-  /** Convex polygon vertices in local sheet coordinates */
+  /** Outer polygon ring in local sheet coordinates */
   vertices: Point[];
+  /** Optional inner cutout hole rings in local sheet coordinates (rendered with evenodd fillRule) */
+  holes?: Point[][];
   /** World X translation in SVG logical units */
   x: number;
   /** World Y translation in SVG logical units */
@@ -53,6 +56,7 @@ export interface GluedPaperLayer extends EntityTimestamps {
   type: 'paper';
   patternId: string;
   vertices: Point[];
+  holes?: Point[][];
   x: number;
   y: number;
   rotation: number;
@@ -121,10 +125,22 @@ export interface CropMarquee {
   rotation: number; // degrees
 }
 
-export interface CutLine {
-  start: Point;
-  end: Point;
+export interface PenAnchor {
+  id: string;
+  x: number;
+  y: number;
+  /** Incoming cubic Bézier handle offset relative to (x, y) */
+  handleIn: Point | null;
+  /** Outgoing cubic Bézier handle offset relative to (x, y) */
+  handleOut: Point | null;
 }
+
+export interface PenPath {
+  anchors: PenAnchor[];
+  closed: boolean;
+}
+
+export type CutInteractionMode = 'pen' | 'move';
 
 export interface GlueStroke {
   points: Point[];
@@ -147,7 +163,8 @@ export interface PaperEditorSession {
   /** Piece currently playing the settle-down animation before committing */
   settlingPieceId: string | null;
   cropMarquee: CropMarquee | null;
-  cutLine: CutLine | null;
+  penPath: PenPath;
+  cutMode: CutInteractionMode;
   /** Undo history scoped to the current editing session */
   history: PaperEditorSnapshot[];
 }
